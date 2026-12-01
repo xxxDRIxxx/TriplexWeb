@@ -5,1044 +5,894 @@ if (session_status() === PHP_SESSION_NONE) {
     session_start();
 }
 
+$sessionRole   = strtolower(trim((string)($_SESSION['role'] ?? $_SESSION['role_name'] ?? '')));
+$isAllowedRole = in_array($sessionRole, ['admin', 'it support', 'it', 'it supp', 'administrator'], true);
+
+if (empty($_SESSION['logged_in']) || !$isAllowedRole) {
+    header('Location: ../index.php?msg=unauthorized');
+    exit;
+}
+
+if (empty($_SESSION['csrf_token'])) {
+    $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+}
+
+ini_set('display_errors', '0');
+error_reporting(E_ALL);
 date_default_timezone_set('Asia/Manila');
 
 require_once __DIR__ . '/../config/db.php';
-require_once __DIR__ . '/../includes/auth.php';
 require_once __DIR__ . '/../includes/portal_helpers.php';
 
-// Strictly enforce IT Support or Admin role access
-requireRole(['Admin', 'IT Support'], '../index.php');
+try {
+    $pdo = getDbConnection();
+} catch (Throwable $e) {
+    error_log('ITtriplex DB connection error: ' . $e->getMessage());
+    die("<div style='font-family:sans-serif;padding:20px;background:#fee2e2;color:#991b1b;border:1px solid #fca5a5;border-radius:8px;'>
+            <h3>Database Connection Error</h3>
+            <p>Unable to connect to MS SQL Server. Please verify config/db.php and SQL Server service status.</p>
+         </div>");
+}
 
-$canViewSecLogs = isItOrAdminRole();
-$pdo = getDbConnection();
 ensurePortalSchema($pdo);
+ensureNotificationSchema($pdo);
 
-// ---------------------------------------------------------
-// DATABASE SYNC FOR COMPATIBILITY (T-SQL SAFE)
-// ---------------------------------------------------------
-$syncColumns = [
-    'is_approved'   => 'ALTER TABLE dbo.users ADD is_approved BIT NOT NULL DEFAULT 1',
-    'name'          => 'ALTER TABLE dbo.users ADD name NVARCHAR(100) NULL',
-    'firstname'     => "ALTER TABLE dbo.users ADD firstname NVARCHAR(100) NOT NULL DEFAULT ''",
-    'lastname'      => "ALTER TABLE dbo.users ADD lastname NVARCHAR(100) NOT NULL DEFAULT ''",
-    'email'         => "ALTER TABLE dbo.users ADD email NVARCHAR(150) NOT NULL DEFAULT ''",
-    'password_hash' => "ALTER TABLE dbo.users ADD password_hash NVARCHAR(255) NOT NULL DEFAULT ''",
-    'role'          => "ALTER TABLE dbo.users ADD [role] NVARCHAR(50) NOT NULL DEFAULT 'User'",
-    'branch'        => "ALTER TABLE dbo.users ADD branch NVARCHAR(100) NOT NULL DEFAULT 'makati'",
-    'branch_id'     => 'ALTER TABLE dbo.users ADD branch_id INT NULL',
-    'created_at'    => 'ALTER TABLE dbo.users ADD created_at DATETIME2 NOT NULL DEFAULT SYSDATETIME()',
+// Ensure optional user columns exist in dbo.users using T-SQL COL_LENGTH checks
+$userColChecks = [
+    'firstname'   => 'NVARCHAR(100) NULL',
+    'lastname'    => 'NVARCHAR(100) NULL',
+    'name'        => 'NVARCHAR(200) NULL',
+    'email'       => 'NVARCHAR(200) NULL',
+    'role'        => 'NVARCHAR(60) NULL',
+    'role_name'   => 'NVARCHAR(60) NULL',
+    'branch'      => 'NVARCHAR(100) NULL',
+    'branch_id'   => 'INT NULL',
+    'is_approved' => 'BIT NOT NULL DEFAULT 1',
+    'is_active'   => 'BIT NOT NULL DEFAULT 1',
 ];
+foreach ($userColChecks as $col => $def) {
+    $pdo->exec("
+        IF OBJECT_ID('dbo.users', 'U') IS NOT NULL AND COL_LENGTH('dbo.users', '{$col}') IS NULL
+            ALTER TABLE dbo.users ADD [{$col}] {$def};
+    ");
+}
 
-foreach ($syncColumns as $colName => $alterSql) {
-    $check = $pdo->prepare("SELECT COL_LENGTH('dbo.users', :col_name)");
-    $check->execute([':col_name' => $colName]);
-    if ($check->fetchColumn() === null) {
-        $pdo->exec($alterSql);
+$tab          = isset($_GET['tab']) ? (string)$_GET['tab'] : 'pending';
+$msg          = isset($_GET['msg']) ? (string)$_GET['msg'] : '';
+$search_query = isset($_GET['q']) ? trim((string)$_GET['q']) : '';
+$viewCompId   = isset($_GET['company_id']) ? (int)$_GET['company_id'] : 0;
+
+$makatiBranchId  = getBranchIdByName($pdo, 'Makati');
+$bicutanBranchId = getBranchIdByName($pdo, 'Bicutan');
+
+// =========================================================
+// POST ACTIONS (USER APPROVAL, CREATE, EDIT, DELETE, MANIFEST, CATALOG, NOTIFICATIONS)
+// =========================================================
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    if (!hash_equals((string)$_SESSION['csrf_token'], (string)($_POST['csrf_token'] ?? ''))) {
+        die('Invalid CSRF token.');
     }
-}
 
-// Handle Company/Customer & Inventory Import + Single Add inside IT-Triplex
-$catalogMsg = handleCatalogImportAndAdd($pdo, null, 'IT-Triplex');
+    $action = trim((string)($_POST['action'] ?? ''));
 
-$msg = $catalogMsg ?? '';
-$errorMsg = '';
-$active_tab = isset($_GET['tab']) ? (string)$_GET['tab'] : 'pending';
-if ($catalogMsg !== null) {
-    $active_tab = 'catalogImport';
-}
+    // 1. Dismiss notification
+    if ($action === 'dismiss_notification') {
+        $notifId = (int)($_POST['notif_id'] ?? 0);
+        if ($notifId > 0) {
+            $stmt = $pdo->prepare('UPDATE dbo.branch_notifications SET is_read = 1 WHERE id = :id');
+            $stmt->execute([':id' => $notifId]);
+        }
+        header('Location: ?tab=' . urlencode($tab));
+        exit;
+    }
 
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && empty($_POST['catalog_action'])) {
-    $action = (string)($_POST['action'] ?? '');
+    // 2. Approve pending account
+    if ($action === 'approve_user') {
+        $uid = (int)($_POST['user_id'] ?? 0);
+        if ($uid > 0) {
+            $stmt = $pdo->prepare('UPDATE dbo.users SET is_approved = 1, is_active = 1 WHERE id = :id');
+            $stmt->execute([':id' => $uid]);
+            logSecurityEvent($pdo, 'APPROVE_USER', "Approved pending user account #{$uid}");
+        }
+        header('Location: ?tab=pending&msg=user_approved');
+        exit;
+    }
 
-    try {
-        if ($action === 'approve_user') {
-            $user_id = (int)($_POST['user_id'] ?? 0);
-            if ($user_id > 0) {
-                $stmt = $pdo->prepare('UPDATE dbo.users SET is_approved = 1 WHERE id = :id');
-                $stmt->execute([':id' => $user_id]);
-                logSecurityEvent($pdo, 'USER_APPROVED', "Approved account ID #{$user_id}");
-                $msg = 'user_approved';
-                $active_tab = 'pending';
-            }
+    // 3. Reject / delete account
+    if ($action === 'reject_user' || $action === 'delete_user') {
+        $uid = (int)($_POST['user_id'] ?? 0);
+        $retTab = (string)($_POST['return_tab'] ?? 'pending');
+        if ($uid > 0 && $uid !== (int)($_SESSION['user_id'] ?? 0)) {
+            $stmt = $pdo->prepare('DELETE FROM dbo.users WHERE id = :id');
+            $stmt->execute([':id' => $uid]);
+            logSecurityEvent($pdo, 'DELETE_USER', "Removed user account #{$uid}");
+        }
+        header('Location: ?tab=' . urlencode($retTab) . '&msg=user_deleted');
+        exit;
+    }
+
+    // 4. Create new account directly in IT-Triplex
+    if ($action === 'create_user') {
+        $firstname = trim((string)($_POST['firstname'] ?? ''));
+        $lastname  = trim((string)($_POST['lastname'] ?? ''));
+        $email     = trim((string)($_POST['email'] ?? ''));
+        $username  = trim((string)($_POST['username'] ?? ''));
+        $password  = (string)($_POST['password'] ?? '');
+        $roleVal   = trim((string)($_POST['role'] ?? 'Operations'));
+        $branchVal = trim((string)($_POST['branch'] ?? 'Makati'));
+        $fullName  = trim($firstname . ' ' . $lastname);
+        $branchId  = getBranchIdByName($pdo, $branchVal);
+
+        if ($firstname === '' || $lastname === '' || $username === '' || strlen($password) < 6) {
+            header('Location: ?tab=pending&msg=invalid_user_input');
+            exit;
         }
 
-        if ($action === 'delete_user') {
-            $user_id = (int)($_POST['user_id'] ?? 0);
-            $branch_target = trim((string)($_POST['branch_target'] ?? ''));
-            if ($user_id > 0) {
-                $stmt = $pdo->prepare('DELETE FROM dbo.users WHERE id = :id');
-                $stmt->execute([':id' => $user_id]);
-                logSecurityEvent($pdo, 'USER_DELETED', "Deleted account ID #{$user_id} (Target: {$branch_target})");
-                $msg = 'user_deleted';
-                if ($branch_target === 'pending') {
-                    $active_tab = 'pending';
-                } else {
-                    $active_tab = (strtolower($branch_target) === 'bicutan') ? 'viewBicutan' : 'viewMakati';
-                }
-            }
+        $chk = $pdo->prepare('SELECT TOP (1) id FROM dbo.users WHERE LOWER(username) = LOWER(:u)');
+        $chk->execute([':u' => $username]);
+        if ($chk->fetchColumn() !== false) {
+            header('Location: ?tab=pending&msg=username_exists');
+            exit;
         }
 
-        if ($action === 'update_user') {
-            $user_id       = (int)($_POST['user_id'] ?? 0);
-            $firstname     = trim((string)($_POST['firstname'] ?? ''));
-            $lastname      = trim((string)($_POST['lastname'] ?? ''));
-            $email         = trim((string)($_POST['email'] ?? ''));
-            $username      = trim((string)($_POST['username'] ?? ''));
-            $password      = (string)($_POST['password'] ?? '');
-            $role          = trim((string)($_POST['role'] ?? 'User'));
-            $branch        = trim((string)($_POST['branch'] ?? 'makati'));
-            $full_name     = trim($firstname . ' ' . $lastname);
-            $isBicutan     = (stripos($branch, 'bicutan') !== false);
-            $globalAccount = isItOrAdminRole($role);
-            $branchId      = $globalAccount ? null : ($isBicutan ? 2 : 1);
-            $branchStore   = $globalAccount ? 'ALL' : $branch;
+        $hash = password_hash($password, PASSWORD_DEFAULT);
+        $ins  = $pdo->prepare(
+            'INSERT INTO dbo.users
+             (firstname, lastname, name, email, username, password_hash, [role], role_name, branch, branch_id, is_approved, is_active)
+             VALUES
+             (:fn, :ln, :name, :email, :u, :ph, :role, :rname, :br, :bid, 1, 1)'
+        );
+        $ins->execute([
+            ':fn'    => $firstname,
+            ':ln'    => $lastname,
+            ':name'  => $fullName,
+            ':email' => $email,
+            ':u'     => $username,
+            ':ph'    => $hash,
+            ':role'  => $roleVal,
+            ':rname' => $roleVal,
+            ':br'    => $branchVal,
+            ':bid'   => $branchId,
+        ]);
 
-            if ($user_id > 0) {
-                if ($password !== '') {
-                    $hashed = password_hash($password, PASSWORD_DEFAULT);
-                    $stmt = $pdo->prepare(
-                        'UPDATE dbo.users
-                         SET firstname = :firstname,
-                             lastname = :lastname,
-                             name = :name,
-                             email = :email,
-                             username = :username,
-                             password_hash = :password_hash,
-                             [role] = :role,
-                             branch = :branch,
-                             branch_id = :branch_id
-                         WHERE id = :id'
-                    );
-                    $stmt->execute([
-                        ':firstname'     => $firstname,
-                        ':lastname'      => $lastname,
-                        ':name'          => $full_name,
-                        ':email'         => $email,
-                        ':username'      => $username,
-                        ':password_hash' => $hashed,
-                        ':role'          => $role,
-                        ':branch'        => $branchStore,
-                        ':branch_id'     => $branchId,
-                        ':id'            => $user_id,
-                    ]);
-                    logSecurityEvent($pdo, 'USER_UPDATED', "Updated account '{$username}' (#{$user_id}) Role: {$role} (including password reset)");
-                } else {
-                    $stmt = $pdo->prepare(
-                        'UPDATE dbo.users
-                         SET firstname = :firstname,
-                             lastname = :lastname,
-                             name = :name,
-                             email = :email,
-                             username = :username,
-                             [role] = :role,
-                             branch = :branch,
-                             branch_id = :branch_id
-                         WHERE id = :id'
-                    );
-                    $stmt->execute([
-                        ':firstname' => $firstname,
-                        ':lastname'  => $lastname,
-                        ':name'      => $full_name,
-                        ':email'     => $email,
-                        ':username'  => $username,
-                        ':role'      => $role,
-                        ':branch'    => $branchStore,
-                        ':branch_id' => $branchId,
-                        ':id'        => $user_id,
-                    ]);
-                    logSecurityEvent($pdo, 'USER_UPDATED', "Updated account '{$username}' (#{$user_id}) Role: {$role}, Branch: {$branchStore}");
-                }
+        logSecurityEvent($pdo, 'CREATE_USER', "Created user '{$username}' ({$roleVal} - {$branchVal})");
+        header('Location: ?tab=viewAll&msg=user_created');
+        exit;
+    }
 
-                $msg = 'user_updated';
-                $active_tab = $isBicutan ? 'viewBicutan' : 'viewMakati';
-            }
-        }
+    // 5. Edit existing user account
+    if ($action === 'update_user') {
+        $uid       = (int)($_POST['user_id'] ?? 0);
+        $firstname = trim((string)($_POST['firstname'] ?? ''));
+        $lastname  = trim((string)($_POST['lastname'] ?? ''));
+        $email     = trim((string)($_POST['email'] ?? ''));
+        $roleVal   = trim((string)($_POST['role'] ?? 'Operations'));
+        $branchVal = trim((string)($_POST['branch'] ?? 'Makati'));
+        $newPass   = (string)($_POST['password'] ?? '');
+        $retTab    = (string)($_POST['return_tab'] ?? 'viewAll');
+        $fullName  = trim($firstname . ' ' . $lastname);
+        $branchId  = getBranchIdByName($pdo, $branchVal);
 
-        if ($action === 'secure_manifest_update') {
-            $req_id = (int)($_POST['req_id'] ?? 0);
-            $new_manifesting_code = trim((string)($_POST['manifesting_code'] ?? ''));
-
-            if ($req_id > 0 && $new_manifesting_code !== '') {
+        if ($uid > 0 && $fullName !== '') {
+            if ($newPass !== '') {
                 $stmt = $pdo->prepare(
-                    "UPDATE dbo.stock_requests
-                     SET manifesting_code = :code,
-                         marking = ISNULL(marking, '') + ' | Manifest Updated (IT)'
-                     WHERE id = :id"
+                    'UPDATE dbo.users
+                     SET firstname = :fn, lastname = :ln, name = :name, email = :email,
+                         [role] = :role, role_name = :rname, branch = :br, branch_id = :bid,
+                         password_hash = :ph
+                     WHERE id = :id'
                 );
                 $stmt->execute([
-                    ':code' => $new_manifesting_code,
-                    ':id'   => $req_id,
+                    ':fn'    => $firstname,
+                    ':ln'    => $lastname,
+                    ':name'  => $fullName,
+                    ':email' => $email,
+                    ':role'  => $roleVal,
+                    ':rname' => $roleVal,
+                    ':br'    => $branchVal,
+                    ':bid'   => $branchId,
+                    ':ph'    => password_hash($newPass, PASSWORD_DEFAULT),
+                    ':id'    => $uid,
                 ]);
-                logSecurityEvent($pdo, 'MANIFEST_UPDATED', "Force-updated Manifest ID on Request #{$req_id} to '{$new_manifesting_code}'");
-                $msg = 'manifest_updated';
-                $active_tab = 'manifest';
-            }
-        }
-    } catch (Throwable $ex) {
-        $errorMsg = $ex->getMessage();
-    }
-}
-
-$manifested_items = [];
-try {
-    $manifested_items = $pdo->query(
-        "SELECT r.*, c.company_name, COALESCE(i.item_name, r.paper_item_name, 'Special Cut') AS item_name
-         FROM dbo.stock_requests r
-         LEFT JOIN dbo.companies c ON r.company_id = c.id
-         LEFT JOIN dbo.items i ON r.item_id = i.id
-         WHERE r.receiving_status = 'Manifested' OR r.status = 'Completed'
-         ORDER BY r.updated_at DESC"
-    )->fetchAll();
-} catch (Throwable $ex) {
-    $manifested_items = [];
-}
-
-$pending_users = [];
-$bicutan_users = [];
-$makati_users  = [];
-try {
-    $allUsers = $pdo->query('SELECT * FROM dbo.users ORDER BY id DESC')->fetchAll();
-    foreach ($allUsers as $u) {
-        if (isset($u['is_approved']) && (int)$u['is_approved'] === 0) {
-            $pending_users[] = $u;
-        } else {
-            $bLower = strtolower(trim((string)($u['branch'] ?? '')));
-            if ($bLower === 'bicutan' || $bLower === 'makati bicutan hub') {
-                $bicutan_users[] = $u;
             } else {
-                $makati_users[] = $u;
+                $stmt = $pdo->prepare(
+                    'UPDATE dbo.users
+                     SET firstname = :fn, lastname = :ln, name = :name, email = :email,
+                         [role] = :role, role_name = :rname, branch = :br, branch_id = :bid
+                     WHERE id = :id'
+                );
+                $stmt->execute([
+                    ':fn'    => $firstname,
+                    ':ln'    => $lastname,
+                    ':name'  => $fullName,
+                    ':email' => $email,
+                    ':role'  => $roleVal,
+                    ':rname' => $roleVal,
+                    ':br'    => $branchVal,
+                    ':bid'   => $branchId,
+                    ':id'    => $uid,
+                ]);
             }
+            logSecurityEvent($pdo, 'UPDATE_USER', "Updated user #{$uid} ({$fullName}, {$roleVal}, {$branchVal})");
         }
+        header('Location: ?tab=' . urlencode($retTab) . '&msg=user_updated');
+        exit;
     }
-} catch (Throwable $ex) {
-    $errorMsg = $errorMsg ?: $ex->getMessage();
+
+    // 6. Edit / Override Manifest ID
+    if ($action === 'update_manifest') {
+        $reqId = (int)($_POST['req_id'] ?? 0);
+        $code  = trim((string)($_POST['manifesting_code'] ?? ''));
+        if ($reqId > 0 && $code !== '') {
+            $stmt = $pdo->prepare(
+                "UPDATE dbo.stock_requests
+                 SET manifesting_code = :code,
+                     receiving_status = 'Manifested',
+                     marking = ISNULL(marking, '') + ' | Manifest Updated (IT)',
+                     updated_at = SYSDATETIME()
+                 WHERE id = :id"
+            );
+            $stmt->execute([':code' => $code, ':id' => $reqId]);
+            logSecurityEvent($pdo, 'OVERRIDE_MANIFEST', "Updated Manifest ID on request #{$reqId} to '{$code}'");
+        }
+        header('Location: ?tab=manifest&msg=manifest_updated');
+        exit;
+    }
+
+    // 7. Catalog Single Add / Excel-CSV Import
+    $targetBranchName = trim((string)($_POST['target_branch_name'] ?? 'Bicutan'));
+    $catalogResult = handleCatalogPostAction($pdo, $targetBranchName);
+    if ($catalogResult !== null) {
+        header('Location: ?tab=catalog&msg=' . urlencode($catalogResult));
+        exit;
+    }
 }
 
-$pending_count = count($pending_users);
-if ($pending_count === 0 && $active_tab === 'pending') {
-    $active_tab = 'viewBicutan';
+// =========================================================
+// DATA QUERIES FOR ALL TABS
+// =========================================================
+$branchesList = $pdo->query('SELECT id, name FROM dbo.branches ORDER BY name ASC')->fetchAll(PDO::FETCH_ASSOC);
+
+$pendingUsers = $pdo->query(
+    'SELECT * FROM dbo.users WHERE COALESCE(is_approved, 0) = 0 ORDER BY id DESC'
+)->fetchAll(PDO::FETCH_ASSOC);
+
+$allUsers = $pdo->query('SELECT * FROM dbo.users ORDER BY id ASC')->fetchAll(PDO::FETCH_ASSOC);
+
+$bicutanUsers = array_values(array_filter($allUsers, static function (array $u): bool {
+    $b = strtolower(trim((string)($u['branch'] ?? '')));
+    return strpos($b, 'bicutan') !== false;
+}));
+
+$makatiUsers = array_values(array_filter($allUsers, static function (array $u): bool {
+    $b = strtolower(trim((string)($u['branch'] ?? '')));
+    return strpos($b, 'makati') !== false && strpos($b, 'bicutan') === false;
+}));
+
+$manifestRows = [];
+if ($tab === 'manifest') {
+    $mSql = "SELECT TOP 150 r.id, r.batch_reference, r.quantity, r.status, r.receiving_status,
+                    r.manifesting_code, r.marking, r.updated_at,
+                    c.company_name, b.name AS branch_name,
+                    COALESCE(i.item_name, r.paper_item_name, 'Special Cut') AS item_name
+             FROM dbo.stock_requests r
+             LEFT JOIN dbo.companies c ON r.company_id = c.id
+             LEFT JOIN dbo.branches b ON r.branch_id = b.id
+             LEFT JOIN dbo.items i ON r.item_id = i.id ";
+    $mParams = [];
+    if ($search_query !== '') {
+        $mSql .= " WHERE r.batch_reference LIKE :q1 OR r.manifesting_code LIKE :q2 OR c.company_name LIKE :q3 OR i.item_name LIKE :q4 ";
+        $like = '%' . $search_query . '%';
+        $mParams = [':q1' => $like, ':q2' => $like, ':q3' => $like, ':q4' => $like];
+    }
+    $mSql .= " ORDER BY r.updated_at DESC";
+    $mStmt = $pdo->prepare($mSql);
+    $mStmt->execute($mParams);
+    $manifestRows = $mStmt->fetchAll(PDO::FETCH_ASSOC);
 }
 
-$history_directory = [];
-try {
-    $history_directory = $pdo->query(
-        'SELECT c.id, c.company_name,
+$historyDirRows = [];
+if ($tab === 'historyDir') {
+    $historyDirRows = $pdo->query(
+        "SELECT c.id, c.company_name,
                 COUNT(r.id) AS total_requests,
-                SUM(r.quantity) AS total_quantity,
-                MAX(r.created_at) AS latest_request
+                COALESCE(SUM(r.quantity), 0) AS total_qty,
+                MAX(r.created_at) AS latest_date
          FROM dbo.companies c
-         JOIN dbo.stock_requests r ON c.id = r.company_id
+         LEFT JOIN dbo.stock_requests r ON c.id = r.company_id
          GROUP BY c.id, c.company_name
-         ORDER BY MAX(r.created_at) DESC'
-    )->fetchAll();
-} catch (Throwable $ex) {
-    $history_directory = [];
+         ORDER BY MAX(r.created_at) DESC, c.company_name ASC"
+    )->fetchAll(PDO::FETCH_ASSOC);
 }
 
-$history_data = [];
-try {
-    $history_data = $pdo->query(
-        "SELECT r.*, c.company_name, c.id AS comp_id,
-                COALESCE(i.item_name, r.paper_item_name, 'Special Cut') AS item_name
-         FROM dbo.stock_requests r
-         LEFT JOIN dbo.companies c ON r.company_id = c.id
-         LEFT JOIN dbo.items i ON r.item_id = i.id
-         ORDER BY r.created_at DESC"
-    )->fetchAll();
-} catch (Throwable $ex) {
-    $history_data = [];
-}
+$historyDetailRows = [];
+$selectedCompanyName = 'All Companies';
+if ($tab === 'historyDetail') {
+    if ($viewCompId > 0) {
+        $cnStmt = $pdo->prepare('SELECT company_name FROM dbo.companies WHERE id = :id');
+        $cnStmt->execute([':id' => $viewCompId]);
+        $selectedCompanyName = (string)($cnStmt->fetchColumn() ?: 'Selected Company');
 
-// Security & Activity Logs (Strictly IT Support & Admin only)
-$logFilterType = trim((string)($_GET['log_type'] ?? ''));
-$logSearch     = trim((string)($_GET['log_q'] ?? ''));
-$securityLogs  = [];
-
-if ($canViewSecLogs) {
-    if ($logFilterType !== '' || $logSearch !== '') {
-        logQueryActivity($pdo, 'IT-Triplex Security Logs', ['type' => $logFilterType, 'q' => $logSearch]);
-    }
-    try {
-        $secSql = 'SELECT TOP (300) * FROM dbo.security_logs WHERE 1=1 ';
-        $secParams = [];
-        if ($logFilterType !== '') {
-            $secSql .= ' AND event_type = :etype ';
-            $secParams[':etype'] = $logFilterType;
-        }
-        if ($logSearch !== '') {
-            $secSql .= ' AND (username LIKE :q1 OR user_role LIKE :q2 OR branch_name LIKE :q3 OR description LIKE :q4 OR ip_address LIKE :q5) ';
-            $like = '%' . $logSearch . '%';
-            for ($i = 1; $i <= 5; $i++) {
-                $secParams[":q{$i}"] = $like;
-            }
-        }
-        $secSql .= ' ORDER BY created_at DESC';
-        $secStmt = $pdo->prepare($secSql);
-        $secStmt->execute($secParams);
-        $securityLogs = $secStmt->fetchAll();
-    } catch (Throwable $ex) {
-        $securityLogs = [];
+        $hdStmt = $pdo->prepare(
+            "SELECT r.*, c.company_name, b.name AS branch_name,
+                    COALESCE(i.item_name, r.paper_item_name, 'Special Cut') AS item_name
+             FROM dbo.stock_requests r
+             LEFT JOIN dbo.companies c ON r.company_id = c.id
+             LEFT JOIN dbo.branches b ON r.branch_id = b.id
+             LEFT JOIN dbo.items i ON r.item_id = i.id
+             WHERE r.company_id = :cid
+             ORDER BY r.created_at DESC"
+        );
+        $hdStmt->execute([':cid' => $viewCompId]);
+        $historyDetailRows = $hdStmt->fetchAll(PDO::FETCH_ASSOC);
+    } else {
+        $historyDetailRows = $pdo->query(
+            "SELECT TOP 150 r.*, c.company_name, b.name AS branch_name,
+                    COALESCE(i.item_name, r.paper_item_name, 'Special Cut') AS item_name
+             FROM dbo.stock_requests r
+             LEFT JOIN dbo.companies c ON r.company_id = c.id
+             LEFT JOIN dbo.branches b ON r.branch_id = b.id
+             LEFT JOIN dbo.items i ON r.item_id = i.id
+             ORDER BY r.created_at DESC"
+        )->fetchAll(PDO::FETCH_ASSOC);
     }
 }
+
+$securityLogs = [];
+if ($tab === 'logs') {
+    $lSql = 'SELECT TOP 250 * FROM dbo.security_logs ';
+    $lParams = [];
+    if ($search_query !== '') {
+        $lSql .= ' WHERE username LIKE :q1 OR event_type LIKE :q2 OR description LIKE :q3 OR branch_name LIKE :q4 ';
+        $like = '%' . $search_query . '%';
+        $lParams = [':q1' => $like, ':q2' => $like, ':q3' => $like, ':q4' => $like];
+    }
+    $lSql .= ' ORDER BY created_at DESC, id DESC';
+    $lStmt = $pdo->prepare($lSql);
+    $lStmt->execute($lParams);
+    $securityLogs = $lStmt->fetchAll(PDO::FETCH_ASSOC);
+}
+
+// System-wide unread branch notifications visible to IT / Admin on top-right bell
+$allBranchNotifs = $pdo->query(
+    "SELECT TOP 25 n.*, tb.name AS target_branch_name, sb.name AS source_branch_name
+     FROM dbo.branch_notifications n
+     LEFT JOIN dbo.branches tb ON n.target_branch_id = tb.id
+     LEFT JOIN dbo.branches sb ON n.source_branch_id = sb.id
+     WHERE n.is_read = 0
+     ORDER BY n.created_at DESC"
+)->fetchAll(PDO::FETCH_ASSOC);
 ?>
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>IT-Triplex - Admin Portal</title>
+    <title>IT-Triplex Administration Portal</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <style>
-        * { box-sizing: border-box; margin: 0; padding: 0; font-family: "Inter", "Segoe UI", Arial, sans-serif; }
-        body { min-height: 100vh; color: #0f172a; background-color: #f8fafc; display: flex; }
-        .sidebar { width: 280px; background-color: #ffffff; border-right: 1px solid #e2e8f0; display: flex; flex-direction: column; padding: 24px 20px; }
-        .sidebar-brand { font-size: 20px; font-weight: 800; margin-bottom: 30px; color: #0f172a; }
-        .sidebar-menu { list-style: none; display: flex; flex-direction: column; gap: 6px; flex-grow: 1; }
-        .sidebar-menu a, .dropdown-btn { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 12px 14px; color: #475569; background: none; border: none; text-decoration: none; border-radius: 8px; font-size: 14px; font-weight: 500; cursor: pointer; text-align: left; }
-        .sidebar-menu a:hover, .dropdown-btn:hover { background-color: #f1f5f9; color: #0f172a; }
-        .sidebar-menu a.active-link { background-color: #eff6ff; color: #2563eb; font-weight: 600; }
-        .dropdown-container { display: flex; flex-direction: column; padding-left: 15px; gap: 4px; margin-top: 4px; }
-        .dropdown-container a { padding: 8px 12px; font-size: 13px; color: #64748b; }
-        .main-content { flex-grow: 1; display: flex; align-items: flex-start; justify-content: center; padding: 40px; overflow-y: auto; }
-        .container { background: #ffffff; padding: 35px 40px; border-radius: 16px; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.03); border: 1px solid #e2e8f0; max-width: 1050px; width: 100%; }
-        .section-box { display: none; }
-        .section-box.active { display: block; }
-        .form-header { margin-bottom: 24px; }
-        h1 { font-size: 22px; font-weight: 700; color: #0f172a; margin-bottom: 6px; }
-        p { color: #64748b; font-size: 14px; }
-        .badge { display: inline-block; padding: 4px 10px; font-size: 12px; font-weight: 600; border-radius: 20px; background-color: #eff6ff; color: #2563eb; margin-bottom: 12px; }
-        .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
-        .form-group { margin-bottom: 16px; text-align: left; }
-        label { display: block; font-size: 13px; font-weight: 600; color: #334155; margin-bottom: 6px; }
-        input, select { width: 100%; padding: 10px 14px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 14px; color: #0f172a; }
-        .submit-btn { width: 100%; padding: 12px; background-color: #2563eb; color: #ffffff; border: none; border-radius: 8px; font-weight: 600; font-size: 14px; cursor: pointer; margin-top: 8px; }
-        .table-responsive { width: 100%; max-height: 520px; overflow-y: auto; margin-top: 20px; border: 1px solid #e2e8f0; border-radius: 8px; }
-        table { width: 100%; border-collapse: collapse; text-align: left; font-size: 14px; }
-        th { background-color: #f8fafc; color: #475569; font-weight: 600; padding: 12px 16px; border-bottom: 1px solid #e2e8f0; position: sticky; top: 0; z-index: 10; }
-        td { padding: 12px 16px; border-bottom: 1px solid #e2e8f0; color: #1e293b; }
-        .pass-code { font-family: monospace; background: #f1f5f9; padding: 4px 8px; border-radius: 4px; color: #0f172a; font-weight: 600; font-size: 12px; }
-        .edit-btn { background-color: #f1f5f9; color: #334155; border: 1px solid #cbd5e1; border-radius: 6px; padding: 6px 12px; font-size: 13px; font-weight: 600; cursor: pointer; }
-        .del-btn { background-color: #fee2e2; color: #991b1b; border: 1px solid #fecaca; border-radius: 6px; padding: 6px 12px; font-size: 13px; font-weight: 600; cursor: pointer; }
-        .status-badge { display: inline-block; padding: 3px 8px; border-radius: 4px; font-size: 12px; font-weight: 600; }
-        .status-pend { background: #fef9c3; color: #854d0e; border: 1px solid #fde047; }
-        .header-flex { display: flex; justify-content: space-between; align-items: flex-start; }
-        .alert-err { background: #fee2e2; color: #991b1b; border: 1px solid #fecaca; padding: 12px 16px; border-radius: 8px; margin-bottom: 20px; font-size: 14px; }
-        .alert-ok { background: #dcfce7; color: #166534; border: 1px solid #bbf7d0; padding: 12px 16px; border-radius: 8px; margin-bottom: 20px; font-size: 14px; font-weight: 500; }
-        .import-card { border: 1px solid #e2e8f0; border-radius: 10px; padding: 18px; background: #f8fafc; }
+        * { box-sizing: border-box; }
+        :root { --sidebar-width: 265px; }
+        body { background: #f1f5f9; font-family: 'Inter', system-ui, sans-serif; color: #334155; font-size: 0.88rem; }
+        .sidebar { width: var(--sidebar-width); height: 100vh; position: fixed; top: 0; left: 0; background: #ffffff; border-right: 1px solid #cbd5e1; display: flex; flex-direction: column; z-index: 1000; }
+        .sidebar-brand { padding: 20px; font-weight: 700; font-size: 1rem; color: #0f172a; border-bottom: 1px solid #e2e8f0; display: flex; align-items: center; gap: 10px; }
+        .sidebar-menu { list-style: none; padding: 14px 12px; margin: 0; flex-grow: 1; overflow-y: auto; display: flex; flex-direction: column; }
+        .sidebar-menu li a { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; color: #475569; text-decoration: none; border-radius: 6px; margin-bottom: 4px; font-weight: 500; transition: all 0.15s ease; }
+        .sidebar-menu li a:hover { background: #f8fafc; color: #0f172a; }
+        .sidebar-menu li.active a { background: #eff6ff; color: #2563eb; font-weight: 600; }
+        .main-content { margin-left: var(--sidebar-width); padding: 24px 28px; }
+        .card { border: 1px solid #cbd5e1; border-radius: 8px; background: #ffffff; box-shadow: 0 2px 4px -1px rgba(0, 0, 0, 0.03); }
+        .table th { background: #f8fafc; color: #475569; font-weight: 600; font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em; border-bottom: 1px solid #cbd5e1; }
     </style>
 </head>
 <body>
 
-    <div class="sidebar">
-        <div class="sidebar-brand">IT-Triplex</div>
-        <ul class="sidebar-menu">
-            <li><a href="../index.php">🏠 Back to Hub</a></li>
+<div class="sidebar">
+    <div class="sidebar-brand"><i class="fa-solid fa-shield-halved text-primary"></i> IT-Triplex Portal</div>
+    <ul class="sidebar-menu">
+        <li><a href="../index.php" class="text-primary fw-semibold"><span><i class="fa-solid fa-arrow-left me-2"></i>Back to Dashboard</span></a></li>
+        <li class="<?php echo $tab === 'pending' ? 'active' : ''; ?>">
+            <a href="?tab=pending"><span><i class="fa-solid fa-user-clock me-2"></i>Pending Approvals</span><?php if (count($pendingUsers) > 0): ?><span class="badge bg-danger"><?php echo count($pendingUsers); ?></span><?php endif; ?></a>
+        </li>
+        <li class="<?php echo $tab === 'viewAll' ? 'active' : ''; ?>"><a href="?tab=viewAll"><span><i class="fa-solid fa-users me-2"></i>All User Accounts</span></a></li>
+        <li class="<?php echo $tab === 'viewBicutan' ? 'active' : ''; ?>"><a href="?tab=viewBicutan"><span><i class="fa-solid fa-warehouse me-2"></i>Bicutan Accounts</span></a></li>
+        <li class="<?php echo $tab === 'viewMakati' ? 'active' : ''; ?>"><a href="?tab=viewMakati"><span><i class="fa-solid fa-building me-2"></i>Makati Accounts</span></a></li>
+        <li class="<?php echo $tab === 'manifest' ? 'active' : ''; ?>"><a href="?tab=manifest"><span><i class="fa-solid fa-barcode me-2"></i>Manifest ID Override</span></a></li>
+        <li class="<?php echo in_array($tab, ['historyDir', 'historyDetail'], true) ? 'active' : ''; ?>"><a href="?tab=historyDir"><span><i class="fa-solid fa-clock-rotate-left me-2"></i>Request History</span></a></li>
+        <li class="<?php echo $tab === 'catalog' ? 'active' : ''; ?>"><a href="?tab=catalog"><span><i class="fa-solid fa-file-import me-2"></i>Catalog &amp; Imports</span></a></li>
+        <li class="<?php echo $tab === 'logs' ? 'active' : ''; ?>"><a href="?tab=logs"><span><i class="fa-solid fa-clipboard-list me-2"></i>Security Logs</span></a></li>
 
-            <li>
-                <a href="#" id="menuPending" onclick="switchView('pending')" class="<?= ($active_tab === 'pending') ? 'active-link' : ''; ?>">
-                    🔔 Pending Approvals
-                    <?php if ($pending_count > 0): ?>
-                        <span style="background-color: #ef4444; color: white; border-radius: 20px; padding: 2px 8px; font-size: 11px; font-weight: bold; margin-left: auto;"><?= $pending_count; ?></span>
-                    <?php endif; ?>
-                </a>
-            </li>
+        <li class="mt-auto px-3 py-2 border-top small text-muted">
+            <div class="fw-bold text-dark"><?php echo htmlspecialchars((string)($_SESSION['name'] ?? $_SESSION['username'] ?? 'IT Admin')); ?></div>
+            <div><?php echo htmlspecialchars((string)($_SESSION['role'] ?? $_SESSION['role_name'] ?? 'IT Support')); ?></div>
+        </li>
+        <li><a href="../Bicutan_inventory/logout.php" class="text-danger"><span><i class="fa-solid fa-right-from-bracket me-2"></i>Logout</span></a></li>
+    </ul>
+</div>
 
-            <li>
-                <button class="dropdown-btn" onclick="toggleDropdown('accountDropdown', 'arrow')">
-                    <span>👤 Create Account</span><span id="arrow">▲</span>
-                </button>
-                <div class="dropdown-container" id="accountDropdown">
-                    <a href="#" id="menuBicutan" onclick="switchView('bicutan')" class="<?= ($active_tab === 'bicutan') ? 'active-link' : ''; ?>">🏢 Bicutan Branch</a>
-                    <a href="#" id="menuMakati" onclick="switchView('makati')" class="<?= ($active_tab === 'makati') ? 'active-link' : ''; ?>">🏢 Makati Branch</a>
-                </div>
-            </li>
+<div class="main-content">
 
-            <li>
-                <button class="dropdown-btn" onclick="toggleDropdown('viewDropdown', 'arrowView')">
-                    <span>🔑 View Accounts</span><span id="arrowView">▼</span>
-                </button>
-                <div class="dropdown-container" id="viewDropdown" style="display: none;">
-                    <a href="#" id="menuViewBicutan" onclick="switchView('viewBicutan')" class="<?= ($active_tab === 'viewBicutan') ? 'active-link' : ''; ?>">📋 Bicutan Directory</a>
-                    <a href="#" id="menuViewMakati" onclick="switchView('viewMakati')" class="<?= ($active_tab === 'viewMakati') ? 'active-link' : ''; ?>">📋 Makati Directory</a>
-                </div>
-            </li>
+    <!-- TOP BAR WITH BACK TO DASHBOARD + CREATE USER + TOP-RIGHT NOTIFICATION BELL -->
+    <div class="d-flex justify-content-between align-items-center mb-3 pb-2 border-bottom flex-wrap gap-2">
+        <div class="d-flex align-items-center gap-2">
+            <a href="../index.php" class="btn btn-outline-secondary btn-sm">
+                <i class="fa-solid fa-arrow-left me-1"></i> Back to Dashboard
+            </a>
+            <button type="button" class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#createUserModal">
+                <i class="fa-solid fa-user-plus me-1"></i> Create Account
+            </button>
+        </div>
 
-            <li>
-                <a href="#" id="menuCatalogImport" onclick="switchView('catalogImport')" class="<?= ($active_tab === 'catalogImport') ? 'active-link' : ''; ?>">
-                    📥 Import Company / Inventory
-                </a>
-            </li>
-
-            <li>
-                <a href="#" id="menuManifest" onclick="switchView('manifest')" class="<?= ($active_tab === 'manifest') ? 'active-link' : ''; ?>">
-                    📦 Edit Manifest IDs
-                </a>
-            </li>
-
-            <li>
-                <a href="#" id="menuHistoryDir" onclick="switchView('historyDir')" class="<?= ($active_tab === 'historyDir') ? 'active-link' : ''; ?>">
-                    📜 Makati History
-                </a>
-            </li>
-
-            <?php if ($canViewSecLogs): ?>
-                <li>
-                    <a href="#" id="menuSecurityLogs" onclick="switchView('securityLogs')" class="<?= ($active_tab === 'securityLogs') ? 'active-link' : ''; ?>">
-                        🛡️ Security &amp; Activity Logs
-                    </a>
-                </li>
-            <?php endif; ?>
-
-            <li><a href="../index.php?logout=1">🚪 Logout</a></li>
-        </ul>
+        <div class="dropdown">
+            <button class="btn btn-outline-primary btn-sm position-relative" type="button" id="itNotifBtn" data-bs-toggle="dropdown" aria-expanded="false">
+                <i class="fa-solid fa-bell me-1"></i> System Notifications
+                <?php if (!empty($allBranchNotifs)): ?>
+                    <span class="badge bg-danger ms-1"><?php echo count($allBranchNotifs); ?></span>
+                <?php endif; ?>
+            </button>
+            <ul class="dropdown-menu dropdown-menu-end shadow p-0" aria-labelledby="itNotifBtn" style="width:380px;max-height:420px;overflow-y:auto;">
+                <li class="px-3 py-2 bg-light border-bottom fw-bold small">Branch Alerts &amp; Auto-Transfers</li>
+                <?php if (empty($allBranchNotifs)): ?>
+                    <li class="px-3 py-3 text-center text-muted small">No unread notifications across branches.</li>
+                <?php else: ?>
+                    <?php foreach ($allBranchNotifs as $bn): ?>
+                        <li class="px-3 py-2 border-bottom small">
+                            <div class="d-flex justify-content-between align-items-start gap-2">
+                                <div>
+                                    <span class="badge bg-secondary"><?php echo htmlspecialchars((string)($bn['target_branch_name'] ?? 'Branch')); ?></span>
+                                    <span class="badge <?php echo $bn['notif_type'] === 'LOW_STOCK' ? 'bg-danger' : 'bg-warning text-dark'; ?>"><?php echo htmlspecialchars((string)$bn['notif_type']); ?></span>
+                                    <div class="fw-semibold mt-1"><?php echo htmlspecialchars((string)$bn['title']); ?></div>
+                                    <div class="text-muted"><?php echo htmlspecialchars((string)$bn['message']); ?></div>
+                                </div>
+                                <form method="POST" class="m-0">
+                                    <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
+                                    <input type="hidden" name="action" value="dismiss_notification">
+                                    <input type="hidden" name="notif_id" value="<?php echo (int)$bn['id']; ?>">
+                                    <button type="submit" class="btn btn-sm btn-outline-secondary py-0 px-1" title="Dismiss">&times;</button>
+                                </form>
+                            </div>
+                        </li>
+                    <?php endforeach; ?>
+                <?php endif; ?>
+            </ul>
+        </div>
     </div>
 
-    <div class="main-content">
-
-        <?php if ($errorMsg !== ''): ?>
-            <div class="container active" style="margin-bottom: 20px;">
-                <div class="alert-err">SQL Error: <?= e($errorMsg); ?></div>
-            </div>
-        <?php endif; ?>
-
-        <!-- PENDING APPROVALS -->
-        <div class="container section-box <?= ($active_tab === 'pending') ? 'active' : ''; ?>" id="boxPending">
-            <div class="form-header">
-                <div class="badge" style="background-color: #fef08a; color: #854d0e;">IT REVIEW QUEUE</div>
-                <h1>Pending Account Registrations</h1>
-                <p>Approve or reject employee accounts created through the login portal.</p>
-            </div>
-
-            <?php if ($msg === 'user_approved'): ?>
-                <div class="alert-ok">✅ Account successfully approved! The user can now log in.</div>
+    <?php if ($msg !== ''): ?>
+        <div class="alert alert-info alert-dismissible fade show py-2 px-3 small mb-3">
+            Status: <strong><?php echo htmlspecialchars($msg); ?></strong>
+            <?php if (!empty($_SESSION['import_summary'])): ?>
+                — <?php echo htmlspecialchars((string)$_SESSION['import_summary']); unset($_SESSION['import_summary']); ?>
             <?php endif; ?>
+            <button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button>
+        </div>
+    <?php endif; ?>
 
+    <!-- TAB 1: PENDING APPROVALS -->
+    <?php if ($tab === 'pending'): ?>
+        <h3 class="fw-bold mb-3"><i class="fa-solid fa-user-clock text-primary"></i> Pending Account Approvals</h3>
+        <div class="card p-4">
             <div class="table-responsive">
-                <table>
-                    <thead>
-                        <tr>
-                            <th>User Name</th>
-                            <th>Branch</th>
-                            <th>Username Setup</th>
-                            <th>Date Requested</th>
-                            <th style="text-align: right;">Action</th>
-                        </tr>
-                    </thead>
+                <table class="table table-hover align-middle mb-0">
+                    <thead><tr><th>ID</th><th>Username</th><th>Full Name</th><th>Email</th><th>Branch</th><th>Role</th><th>Actions</th></tr></thead>
                     <tbody>
-                        <?php if (empty($pending_users)): ?>
-                            <tr><td colspan="5" style="text-align: center; color: #64748b; padding: 20px;">No pending account approvals at the moment.</td></tr>
-                        <?php else: ?>
-                            <?php foreach ($pending_users as $pu): ?>
-                                <tr>
-                                    <td>
-                                        <strong>
-                                            <?php
-                                            $disp_name = trim((string)($pu['firstname'] ?? '') . ' ' . (string)($pu['lastname'] ?? ''));
-                                            echo e($disp_name !== '' ? $disp_name : (string)($pu['name'] ?? 'Unknown User'));
-                                            ?>
-                                        </strong>
-                                    </td>
-                                    <td><span class="status-badge status-pend"><?= e(strtoupper((string)($pu['branch'] ?? ''))); ?></span></td>
-                                    <td><span class="pass-code"><?= e((string)$pu['username']); ?></span></td>
-                                    <td><small style="color: #64748b;"><?= !empty($pu['created_at']) ? e(date('M d, Y h:i A', strtotime((string)$pu['created_at']))) : 'N/A'; ?></small></td>
-                                    <td style="text-align: right;">
-                                        <form action="ITtriplex.php" method="POST" style="display:inline-block;" onsubmit="return confirm('Allow this user to log in to the system?');">
-                                            <input type="hidden" name="action" value="approve_user">
-                                            <input type="hidden" name="user_id" value="<?= (int)$pu['id']; ?>">
-                                            <button type="submit" class="edit-btn" style="background: #dcfce7; color: #166534; border-color: #bbf7d0;">Approve</button>
-                                        </form>
-                                        <form action="ITtriplex.php" method="POST" style="display:inline-block; margin-left: 4px;" onsubmit="return confirm('Reject and permanently delete this account request?');">
-                                            <input type="hidden" name="action" value="delete_user">
-                                            <input type="hidden" name="user_id" value="<?= (int)$pu['id']; ?>">
-                                            <input type="hidden" name="branch_target" value="pending">
-                                            <button type="submit" class="del-btn">Reject</button>
-                                        </form>
-                                    </td>
-                                </tr>
-                            <?php endforeach; ?>
-                        <?php endif; ?>
+                    <?php if (empty($pendingUsers)): ?>
+                        <tr><td colspan="7" class="text-center text-muted py-4">No pending registration requests.</td></tr>
+                    <?php else: ?>
+                        <?php foreach ($pendingUsers as $pu): ?>
+                            <tr>
+                                <td>#<?php echo (int)$pu['id']; ?></td>
+                                <td><code><?php echo htmlspecialchars((string)$pu['username']); ?></code></td>
+                                <td><strong><?php echo htmlspecialchars((string)($pu['name'] ?? trim(($pu['firstname'] ?? '') . ' ' . ($pu['lastname'] ?? '')))); ?></strong></td>
+                                <td><?php echo htmlspecialchars((string)($pu['email'] ?? 'N/A')); ?></td>
+                                <td><span class="badge bg-light text-dark border"><?php echo htmlspecialchars((string)($pu['branch'] ?? 'Unassigned')); ?></span></td>
+                                <td><span class="badge bg-primary"><?php echo htmlspecialchars((string)($pu['role_name'] ?? $pu['role'] ?? 'Operations')); ?></span></td>
+                                <td class="d-flex gap-1">
+                                    <form method="POST" class="m-0">
+                                        <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
+                                        <input type="hidden" name="action" value="approve_user">
+                                        <input type="hidden" name="user_id" value="<?php echo (int)$pu['id']; ?>">
+                                        <button type="submit" class="btn btn-sm btn-success">Approve</button>
+                                    </form>
+                                    <form method="POST" class="m-0">
+                                        <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
+                                        <input type="hidden" name="action" value="reject_user">
+                                        <input type="hidden" name="return_tab" value="pending">
+                                        <input type="hidden" name="user_id" value="<?php echo (int)$pu['id']; ?>">
+                                        <button type="submit" class="btn btn-sm btn-danger" onclick="return confirm('Reject and delete this user?')">Reject</button>
+                                    </form>
+                                </td>
+                            </tr>
+                        <?php endforeach; ?>
+                    <?php endif; ?>
                     </tbody>
                 </table>
             </div>
         </div>
 
-        <!-- IMPORT COMPANY / CUSTOMER & INVENTORY -->
-        <div class="container section-box <?= ($active_tab === 'catalogImport') ? 'active' : ''; ?>" id="boxCatalogImport">
-            <div class="form-header">
-                <div class="badge" style="background-color: #dcfce7; color: #166534;">MASTER DATA IMPORT</div>
-                <h1>Import &amp; Add Companies, Customers &amp; Inventory</h1>
-                <p>Bulk-import Excel/CSV master files (<code>tblCustomer.xls</code> / <code>tblInventoryItem.xls</code> format) or add single records.</p>
+    <!-- TAB 2: ALL / BICUTAN / MAKATI ACCOUNTS -->
+    <?php elseif (in_array($tab, ['viewAll', 'viewBicutan', 'viewMakati'], true)): ?>
+        <?php
+        $displayUsers = $allUsers;
+        $headingTitle = 'All User Accounts';
+        if ($tab === 'viewBicutan') {
+            $displayUsers = $bicutanUsers;
+            $headingTitle = 'Bicutan Hub Accounts';
+        } elseif ($tab === 'viewMakati') {
+            $displayUsers = $makatiUsers;
+            $headingTitle = 'Makati Hub Accounts';
+        }
+        ?>
+        <h3 class="fw-bold mb-3"><i class="fa-solid fa-users text-primary"></i> <?php echo htmlspecialchars($headingTitle); ?></h3>
+        <div class="card p-4">
+            <div class="table-responsive">
+                <table class="table table-hover align-middle mb-0">
+                    <thead><tr><th>ID</th><th>Username</th><th>Full Name</th><th>Email</th><th>Role</th><th>Branch</th><th>Status</th><th>Actions</th></tr></thead>
+                    <tbody>
+                    <?php if (empty($displayUsers)): ?>
+                        <tr><td colspan="8" class="text-center text-muted py-4">No accounts found in this view.</td></tr>
+                    <?php else: ?>
+                        <?php foreach ($displayUsers as $u): ?>
+                            <?php
+                            $uRole   = (string)($u['role_name'] ?? $u['role'] ?? 'Operations');
+                            $uBranch = (string)($u['branch'] ?? 'Makati');
+                            $uFirst  = (string)($u['firstname'] ?? '');
+                            $uLast   = (string)($u['lastname'] ?? '');
+                            $uName   = (string)($u['name'] ?? trim($uFirst . ' ' . $uLast) ?: $u['username']);
+                            if ($uFirst === '' && strpos($uName, ' ') !== false) {
+                                [$uFirst, $uLast] = explode(' ', $uName, 2);
+                            } elseif ($uFirst === '') {
+                                $uFirst = $uName;
+                            }
+                            $isAppr = (int)($u['is_approved'] ?? 1) === 1;
+                            ?>
+                            <tr>
+                                <td>#<?php echo (int)$u['id']; ?></td>
+                                <td><code><?php echo htmlspecialchars((string)$u['username']); ?></code></td>
+                                <td><strong><?php echo htmlspecialchars($uName); ?></strong></td>
+                                <td><?php echo htmlspecialchars((string)($u['email'] ?? '')); ?></td>
+                                <td><span class="badge bg-primary"><?php echo htmlspecialchars($uRole); ?></span></td>
+                                <td><span class="badge bg-light text-dark border"><?php echo htmlspecialchars($uBranch); ?></span></td>
+                                <td><?php echo $isAppr ? '<span class="badge bg-success">Active</span>' : '<span class="badge bg-warning text-dark">Pending</span>'; ?></td>
+                                <td class="d-flex gap-1">
+                                    <button type="button" class="btn btn-sm btn-outline-primary"
+                                            onclick="openEditModal(<?php echo (int)$u['id']; ?>, '<?php echo htmlspecialchars($uFirst, ENT_QUOTES); ?>', '<?php echo htmlspecialchars($uLast, ENT_QUOTES); ?>', '<?php echo htmlspecialchars((string)($u['email'] ?? ''), ENT_QUOTES); ?>', '<?php echo htmlspecialchars($uRole, ENT_QUOTES); ?>', '<?php echo htmlspecialchars($uBranch, ENT_QUOTES); ?>', '<?php echo htmlspecialchars($tab, ENT_QUOTES); ?>')">
+                                        Edit
+                                    </button>
+                                    <?php if ((int)$u['id'] !== (int)($_SESSION['user_id'] ?? 0)): ?>
+                                        <form method="POST" class="m-0">
+                                            <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
+                                            <input type="hidden" name="action" value="delete_user">
+                                            <input type="hidden" name="return_tab" value="<?php echo htmlspecialchars($tab); ?>">
+                                            <input type="hidden" name="user_id" value="<?php echo (int)$u['id']; ?>">
+                                            <button type="submit" class="btn btn-sm btn-outline-danger" onclick="return confirm('Delete this user account?')">Delete</button>
+                                        </form>
+                                    <?php endif; ?>
+                                </td>
+                            </tr>
+                        <?php endforeach; ?>
+                    <?php endif; ?>
+                    </tbody>
+                </table>
             </div>
+        </div>
 
-            <?php if ($msg === 'import_success'): ?>
-                <div class="alert-ok">✅ <?= e((string)($_SESSION['import_summary'] ?? 'Import completed successfully.')); ?></div>
-            <?php elseif ($msg === 'company_added' || $msg === 'item_added'): ?>
-                <div class="alert-ok">✅ Record successfully added to the master database.</div>
-            <?php elseif (strpos($msg, 'error_') === 0): ?>
-                <div class="alert-err">❌ Error (<?= e($msg); ?>): Please verify your file format (<code>.csv</code> or <code>.xls</code>/<code>.xlsx</code> with PhpSpreadsheet) and column headers.</div>
-            <?php endif; ?>
+    <!-- TAB 3: MANIFEST ID OVERRIDE -->
+    <?php elseif ($tab === 'manifest'): ?>
+        <h3 class="fw-bold mb-3"><i class="fa-solid fa-barcode text-primary"></i> Manifest ID Override</h3>
+        <div class="card p-3 mb-3">
+            <form method="GET" class="row g-2">
+                <input type="hidden" name="tab" value="manifest">
+                <div class="col-md-10"><input type="text" name="q" class="form-control" placeholder="Search batch reference, manifest code, company, or item..." value="<?php echo htmlspecialchars($search_query); ?>"></div>
+                <div class="col-md-2 d-grid"><button type="submit" class="btn btn-primary">Search</button></div>
+            </form>
+        </div>
+        <div class="card p-4">
+            <div class="table-responsive">
+                <table class="table table-hover align-middle mb-0">
+                    <thead><tr><th>Req ID</th><th>Batch Ref</th><th>Branch</th><th>Company</th><th>Item</th><th>Qty</th><th>Status</th><th>Manifest ID</th></tr></thead>
+                    <tbody>
+                    <?php if (empty($manifestRows)): ?>
+                        <tr><td colspan="8" class="text-center text-muted py-4">No requests found.</td></tr>
+                    <?php else: ?>
+                        <?php foreach ($manifestRows as $mr): ?>
+                            <tr>
+                                <td>#<?php echo (int)$mr['id']; ?></td>
+                                <td><code><?php echo htmlspecialchars((string)($mr['batch_reference'] ?? 'N/A')); ?></code></td>
+                                <td><?php echo htmlspecialchars((string)($mr['branch_name'] ?? 'N/A')); ?></td>
+                                <td><?php echo htmlspecialchars((string)($mr['company_name'] ?? 'N/A')); ?></td>
+                                <td><?php echo htmlspecialchars((string)$mr['item_name']); ?></td>
+                                <td><strong><?php echo (int)$mr['quantity']; ?></strong></td>
+                                <td><?php echo htmlspecialchars((string)$mr['status']); ?></td>
+                                <td>
+                                    <form method="POST" class="d-inline-flex gap-1">
+                                        <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
+                                        <input type="hidden" name="action" value="update_manifest">
+                                        <input type="hidden" name="req_id" value="<?php echo (int)$mr['id']; ?>">
+                                        <input type="text" name="manifesting_code" class="form-control form-control-sm" value="<?php echo htmlspecialchars((string)($mr['manifesting_code'] ?? '')); ?>" placeholder="MAN-..." required style="width:150px;">
+                                        <button type="submit" class="btn btn-sm btn-primary">Save</button>
+                                    </form>
+                                </td>
+                            </tr>
+                        <?php endforeach; ?>
+                    <?php endif; ?>
+                    </tbody>
+                </table>
+            </div>
+        </div>
 
-            <div class="form-grid">
-                <div class="import-card">
-                    <h3 style="margin-bottom: 10px; font-size: 16px;">Import Companies &amp; Customers</h3>
-                    <p style="margin-bottom: 12px; font-size: 12px;">Expected columns: <code>CustomerID, CustomerName</code></p>
-                    <form action="ITtriplex.php" method="POST" enctype="multipart/form-data">
-                        <input type="hidden" name="catalog_action" value="import_company_customer">
-                        <input type="file" name="company_customer_file" accept=".xls,.xlsx,.csv" required>
-                        <button type="submit" class="submit-btn" style="background-color: #059669;">Upload &amp; Import Customers</button>
-                    </form>
-                    <hr style="margin: 16px 0; border: 0; border-top: 1px solid #cbd5e1;">
-                    <h3 style="margin-bottom: 10px; font-size: 16px;">Single Add Company / Customer</h3>
-                    <form action="ITtriplex.php" method="POST">
-                        <input type="hidden" name="catalog_action" value="add_company_customer">
-                        <div class="form-group"><label>Customer ID (Optional)</label><input type="number" name="external_customer_id" placeholder="e.g. 52446"></div>
-                        <div class="form-group"><label>Company / Customer Name</label><input type="text" name="company_name" required placeholder="e.g. Triplex Corporation"></div>
-                        <button type="submit" class="submit-btn">Add Company / Customer</button>
-                    </form>
-                </div>
+    <!-- TAB 4: REQUEST HISTORY DIRECTORY -->
+    <?php elseif ($tab === 'historyDir'): ?>
+        <div class="d-flex justify-content-between align-items-center mb-3">
+            <h3 class="fw-bold mb-0"><i class="fa-solid fa-clock-rotate-left text-primary"></i> Company Request Directory</h3>
+            <a href="?tab=historyDetail" class="btn btn-outline-primary btn-sm">View All Line Items</a>
+        </div>
+        <div class="card p-4">
+            <div class="table-responsive">
+                <table class="table table-hover align-middle mb-0">
+                    <thead><tr><th>Company Name</th><th class="text-center">Total Requests</th><th class="text-center">Total Qty</th><th>Latest Request</th><th class="text-end">Details</th></tr></thead>
+                    <tbody>
+                    <?php if (empty($historyDirRows)): ?>
+                        <tr><td colspan="5" class="text-center text-muted py-4">No company records found.</td></tr>
+                    <?php else: ?>
+                        <?php foreach ($historyDirRows as $hd): ?>
+                            <tr>
+                                <td><strong><?php echo htmlspecialchars((string)$hd['company_name']); ?></strong></td>
+                                <td class="text-center"><?php echo (int)$hd['total_requests']; ?></td>
+                                <td class="text-center"><?php echo number_format((float)$hd['total_qty']); ?></td>
+                                <td><small class="text-muted"><?php echo !empty($hd['latest_date']) ? date('M d, Y h:i A', strtotime((string)$hd['latest_date'])) : 'No orders yet'; ?></small></td>
+                                <td class="text-end">
+                                    <a href="?tab=historyDetail&company_id=<?php echo (int)$hd['id']; ?>" class="btn btn-sm btn-outline-primary">View Orders</a>
+                                </td>
+                            </tr>
+                        <?php endforeach; ?>
+                    <?php endif; ?>
+                    </tbody>
+                </table>
+            </div>
+        </div>
 
-                <div class="import-card">
-                    <h3 style="margin-bottom: 10px; font-size: 16px;">Import Inventory Items</h3>
-                    <p style="margin-bottom: 12px; font-size: 12px;">Expected columns: <code>InventoryItemID, InventoryItemDescription, InventoryCategoryID</code></p>
-                    <form action="ITtriplex.php" method="POST" enctype="multipart/form-data">
-                        <input type="hidden" name="catalog_action" value="import_inventory_file">
-                        <input type="file" name="inventory_import_file" accept=".xls,.xlsx,.csv" required>
-                        <div class="form-group"><label>Default Initial Quantity</label><input type="number" name="default_qty" value="0" min="0"></div>
-                        <button type="submit" class="submit-btn" style="background-color: #059669;">Upload &amp; Import Inventory</button>
-                    </form>
-                    <hr style="margin: 16px 0; border: 0; border-top: 1px solid #cbd5e1;">
-                    <h3 style="margin-bottom: 10px; font-size: 16px;">Single Add Inventory Item</h3>
-                    <form action="ITtriplex.php" method="POST">
-                        <input type="hidden" name="catalog_action" value="add_inventory_item">
-                        <div class="form-group"><label>Item Description</label><input type="text" name="item_description" required placeholder="e.g. BOOKPAPER IMPORTED 50# 28 X 34"></div>
-                        <div class="form-grid">
-                            <div class="form-group"><label>Category ID</label><input type="number" name="category_id" value="2"></div>
-                            <div class="form-group"><label>Initial Quantity</label><input type="number" name="quantity" value="0" min="0"></div>
+    <!-- TAB 5: REQUEST HISTORY LINE ITEMS -->
+    <?php elseif ($tab === 'historyDetail'): ?>
+        <div class="d-flex justify-content-between align-items-center mb-3">
+            <h3 class="fw-bold mb-0"><i class="fa-solid fa-list-check text-primary"></i> Orders: <?php echo htmlspecialchars($selectedCompanyName); ?></h3>
+            <a href="?tab=historyDir" class="btn btn-outline-secondary btn-sm">&larr; Back to Directory</a>
+        </div>
+        <div class="card p-4">
+            <div class="table-responsive">
+                <table class="table table-hover align-middle mb-0">
+                    <thead><tr><th>Req ID</th><th>Batch Ref</th><th>Branch</th><th>Company</th><th>Item</th><th>Qty</th><th>Status</th><th>Manifest</th><th>Date</th></tr></thead>
+                    <tbody>
+                    <?php if (empty($historyDetailRows)): ?>
+                        <tr><td colspan="9" class="text-center text-muted py-4">No order line items found.</td></tr>
+                    <?php else: ?>
+                        <?php foreach ($historyDetailRows as $hr): ?>
+                            <tr>
+                                <td>#<?php echo (int)$hr['id']; ?></td>
+                                <td><code><?php echo htmlspecialchars((string)($hr['batch_reference'] ?? 'N/A')); ?></code></td>
+                                <td><?php echo htmlspecialchars((string)($hr['branch_name'] ?? 'N/A')); ?></td>
+                                <td><?php echo htmlspecialchars((string)($hr['company_name'] ?? 'N/A')); ?></td>
+                                <td><strong><?php echo htmlspecialchars((string)$hr['item_name']); ?></strong></td>
+                                <td><?php echo (int)$hr['quantity']; ?></td>
+                                <td><?php echo htmlspecialchars((string)$hr['status']); ?></td>
+                                <td><code><?php echo htmlspecialchars((string)($hr['manifesting_code'] ?? '-')); ?></code></td>
+                                <td><small class="text-muted"><?php echo !empty($hr['created_at']) ? date('M d, Y', strtotime((string)$hr['created_at'])) : 'N/A'; ?></small></td>
+                            </tr>
+                        <?php endforeach; ?>
+                    <?php endif; ?>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+    <!-- TAB 6: CATALOG & EXCEL/CSV IMPORTS -->
+    <?php elseif ($tab === 'catalog'): ?>
+        <h3 class="fw-bold mb-3"><i class="fa-solid fa-file-import text-primary"></i> Import Companies &amp; Branch Inventory</h3>
+        <div class="row g-4">
+            <div class="col-md-6">
+                <div class="card p-4">
+                    <h5 class="fw-bold mb-3">Import Customers / Companies (CSV / XLS / XLSX)</h5>
+                    <form method="POST" enctype="multipart/form-data">
+                        <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
+                        <input type="hidden" name="catalog_action" value="import_companies_excel">
+                        <div class="mb-3">
+                            <label class="form-label">Target Branch</label>
+                            <select name="target_branch_name" class="form-select">
+                                <?php foreach ($branchesList as $br): ?>
+                                    <option value="<?php echo htmlspecialchars((string)$br['name']); ?>"><?php echo htmlspecialchars((string)$br['name']); ?></option>
+                                <?php endforeach; ?>
+                            </select>
                         </div>
-                        <button type="submit" class="submit-btn">Add Inventory Item</button>
+                        <div class="mb-3">
+                            <label class="form-label">Spreadsheet File *</label>
+                            <input type="file" name="customer_excel" class="form-control" accept=".csv,.xls,.xlsx" required>
+                        </div>
+                        <button type="submit" class="btn btn-primary">Import Companies</button>
+                    </form>
+                </div>
+            </div>
+            <div class="col-md-6">
+                <div class="card p-4">
+                    <h5 class="fw-bold mb-3">Import Inventory Items (CSV / XLS / XLSX)</h5>
+                    <form method="POST" enctype="multipart/form-data">
+                        <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
+                        <input type="hidden" name="catalog_action" value="import_items_excel">
+                        <div class="mb-3">
+                            <label class="form-label">Target Branch</label>
+                            <select name="target_branch_name" class="form-select">
+                                <?php foreach ($branchesList as $br): ?>
+                                    <option value="<?php echo htmlspecialchars((string)$br['name']); ?>"><?php echo htmlspecialchars((string)$br['name']); ?></option>
+                                <?php endforeach; ?>
+                            </select>
+                        </div>
+                        <div class="mb-3">
+                            <label class="form-label">Spreadsheet File *</label>
+                            <input type="file" name="item_excel" class="form-control" accept=".csv,.xls,.xlsx" required>
+                        </div>
+                        <div class="mb-3">
+                            <label class="form-label">Default Starting Qty (if file has no Quantity column)</label>
+                            <input type="number" name="default_import_qty" class="form-control" min="0" value="0">
+                        </div>
+                        <button type="submit" class="btn btn-success">Import Inventory</button>
                     </form>
                 </div>
             </div>
         </div>
 
-        <!-- BICUTAN CREATE FORM -->
-        <div class="container section-box <?= ($active_tab === 'bicutan') ? 'active' : ''; ?>" id="boxBicutan">
-            <div class="form-header">
-                <div class="badge">BICUTAN BRANCH</div>
-                <h1>Create Bicutan Account</h1>
-                <p>Fill in the required details to provision a new user account for Bicutan.</p>
-            </div>
-            <form action="process_create.php" method="POST">
-                <input type="hidden" name="branch" value="Makati Bicutan Hub">
-                <div class="form-grid">
-                    <div class="form-group"><label>First Name</label><input type="text" name="firstname" required></div>
-                    <div class="form-group"><label>Last Name</label><input type="text" name="lastname" required></div>
-                </div>
-                <div class="form-group"><label>Company Email Address</label><input type="email" name="email"></div>
-                <div class="form-grid">
-                    <div class="form-group"><label>Username</label><input type="text" name="username" required></div>
-                    <div class="form-group"><label>Temporary Password</label><input type="password" name="password" required></div>
-                </div>
-                <div class="form-group">
-                    <label>Role</label>
-                    <select name="role" required>
-                        <option value="">Select Role</option>
-                        <option value="Admin">Admin (All Branches)</option>
-                        <option value="IT Support">IT Support (All Branches)</option>
-                        <option value="Operations">Operations</option>
-                        <option value="Logistics">Logistics</option>
-                        <option value="User">User</option>
-                    </select>
-                </div>
-                <button type="submit" class="submit-btn">Create Bicutan Account</button>
+    <!-- TAB 7: SECURITY LOGS -->
+    <?php elseif ($tab === 'logs'): ?>
+        <h3 class="fw-bold mb-3"><i class="fa-solid fa-clipboard-list text-primary"></i> Security &amp; Activity Logs</h3>
+        <div class="card p-3 mb-3">
+            <form method="GET" class="row g-2">
+                <input type="hidden" name="tab" value="logs">
+                <div class="col-md-10"><input type="text" name="q" class="form-control" placeholder="Filter by username, event type, branch, or description..." value="<?php echo htmlspecialchars($search_query); ?>"></div>
+                <div class="col-md-2 d-grid"><button type="submit" class="btn btn-primary">Filter Logs</button></div>
             </form>
         </div>
-
-        <!-- MAKATI CREATE FORM -->
-        <div class="container section-box <?= ($active_tab === 'makati') ? 'active' : ''; ?>" id="boxMakati">
-            <div class="form-header">
-                <div class="badge" style="background-color: #fef3c7; color: #d97706;">MAKATI BRANCH</div>
-                <h1>Create Makati Account</h1>
-                <p>Fill in the required details to provision a new user account for Makati.</p>
-            </div>
-            <form action="process_create.php" method="POST">
-                <input type="hidden" name="branch" value="makati">
-                <div class="form-grid">
-                    <div class="form-group"><label>First Name</label><input type="text" name="firstname" required></div>
-                    <div class="form-group"><label>Last Name</label><input type="text" name="lastname" required></div>
-                </div>
-                <div class="form-group"><label>Company Email Address</label><input type="email" name="email"></div>
-                <div class="form-grid">
-                    <div class="form-group"><label>Username</label><input type="text" name="username" required></div>
-                    <div class="form-group"><label>Temporary Password</label><input type="password" name="password" required></div>
-                </div>
-                <div class="form-group">
-                    <label>Role</label>
-                    <select name="role" required>
-                        <option value="">Select Role</option>
-                        <option value="Admin">Admin (All Branches)</option>
-                        <option value="IT Support">IT Support (All Branches)</option>
-                        <option value="Operations">Operations</option>
-                        <option value="Logistics">Logistics</option>
-                        <option value="User">User</option>
-                    </select>
-                </div>
-                <button type="submit" class="submit-btn" style="background-color: #d97706;">Create Makati Account</button>
-            </form>
-        </div>
-
-        <!-- BICUTAN DIRECTORY -->
-        <div class="container section-box <?= ($active_tab === 'viewBicutan') ? 'active' : ''; ?>" id="boxViewBicutan">
-            <div class="form-header">
-                <div class="badge">BICUTAN DIRECTORY</div>
-                <h1>Bicutan Accounts</h1>
-                <p>List of active authorized user accounts assigned to Bicutan.</p>
-            </div>
+        <div class="card p-4">
             <div class="table-responsive">
-                <table>
-                    <thead>
-                        <tr>
-                            <th>Name</th>
-                            <th>Role</th>
-                            <th>Username</th>
-                            <th style="text-align: right;">Action</th>
-                        </tr>
-                    </thead>
+                <table class="table table-sm table-hover align-middle mb-0">
+                    <thead><tr><th>ID</th><th>User</th><th>Role</th><th>Branch</th><th>Event</th><th>Description</th><th>IP</th><th>Timestamp</th></tr></thead>
                     <tbody>
-                        <?php if (empty($bicutan_users)): ?>
-                            <tr><td colspan="4" style="text-align: center; color: #64748b; padding: 20px;">No Bicutan accounts found.</td></tr>
-                        <?php else: ?>
-                            <?php foreach ($bicutan_users as $bu): ?>
-                                <tr>
-                                    <td>
-                                        <strong>
-                                            <?php
-                                            $disp_name = trim((string)($bu['firstname'] ?? '') . ' ' . (string)($bu['lastname'] ?? ''));
-                                            echo e($disp_name !== '' ? $disp_name : (string)($bu['name'] ?? 'Unknown User'));
-                                            ?>
-                                        </strong>
-                                        <br><small style="color: #64748b;"><?= e((string)($bu['email'] ?? 'N/A')); ?></small>
-                                    </td>
-                                    <td><?= e((string)($bu['role'] ?? 'User')); ?></td>
-                                    <td><span class="pass-code"><?= e((string)$bu['username']); ?></span></td>
-                                    <td style="text-align: right;">
-                                        <button type="button" class="edit-btn" onclick='openEditModal(<?= json_encode($bu, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT); ?>)'>Edit</button>
-                                        <form action="ITtriplex.php" method="POST" style="display:inline-block; margin-left: 4px;" onsubmit="return confirm('Delete this account?');">
-                                            <input type="hidden" name="action" value="delete_user">
-                                            <input type="hidden" name="user_id" value="<?= (int)$bu['id']; ?>">
-                                            <input type="hidden" name="branch_target" value="bicutan">
-                                            <button type="submit" class="del-btn">Delete</button>
-                                        </form>
-                                    </td>
-                                </tr>
-                            <?php endforeach; ?>
-                        <?php endif; ?>
+                    <?php if (empty($securityLogs)): ?>
+                        <tr><td colspan="8" class="text-center text-muted py-4">No security logs found.</td></tr>
+                    <?php else: ?>
+                        <?php foreach ($securityLogs as $sl): ?>
+                            <tr>
+                                <td>#<?php echo (int)$sl['id']; ?></td>
+                                <td><code><?php echo htmlspecialchars((string)($sl['username'] ?? '')); ?></code></td>
+                                <td><?php echo htmlspecialchars((string)($sl['user_role'] ?? '')); ?></td>
+                                <td><?php echo htmlspecialchars((string)($sl['branch_name'] ?? '')); ?></td>
+                                <td><span class="badge bg-dark"><?php echo htmlspecialchars((string)($sl['event_type'] ?? '')); ?></span></td>
+                                <td><?php echo htmlspecialchars((string)($sl['description'] ?? '')); ?></td>
+                                <td><small><?php echo htmlspecialchars((string)($sl['ip_address'] ?? '')); ?></small></td>
+                                <td><small class="text-muted"><?php echo htmlspecialchars((string)($sl['created_at'] ?? '')); ?></small></td>
+                            </tr>
+                        <?php endforeach; ?>
+                    <?php endif; ?>
                     </tbody>
                 </table>
             </div>
         </div>
+    <?php endif; ?>
+</div>
 
-        <!-- MAKATI DIRECTORY -->
-        <div class="container section-box <?= ($active_tab === 'viewMakati') ? 'active' : ''; ?>" id="boxViewMakati">
-            <div class="form-header">
-                <div class="badge" style="background-color: #fef3c7; color: #d97706;">MAKATI DIRECTORY</div>
-                <h1>Makati Accounts</h1>
-                <p>List of active authorized user accounts assigned to Makati.</p>
-            </div>
-            <div class="table-responsive">
-                <table>
-                    <thead>
-                        <tr>
-                            <th>Name</th>
-                            <th>Role</th>
-                            <th>Username</th>
-                            <th style="text-align: right;">Action</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        <?php if (empty($makati_users)): ?>
-                            <tr><td colspan="4" style="text-align: center; color: #64748b; padding: 20px;">No Makati accounts found.</td></tr>
-                        <?php else: ?>
-                            <?php foreach ($makati_users as $mu): ?>
-                                <tr>
-                                    <td>
-                                        <strong>
-                                            <?php
-                                            $disp_name = trim((string)($mu['firstname'] ?? '') . ' ' . (string)($mu['lastname'] ?? ''));
-                                            echo e($disp_name !== '' ? $disp_name : (string)($mu['name'] ?? 'Unknown User'));
-                                            ?>
-                                        </strong>
-                                        <br><small style="color: #64748b;"><?= e((string)($mu['email'] ?? 'N/A')); ?></small>
-                                    </td>
-                                    <td><?= e((string)($mu['role'] ?? 'User')); ?></td>
-                                    <td><span class="pass-code"><?= e((string)$mu['username']); ?></span></td>
-                                    <td style="text-align: right;">
-                                        <button type="button" class="edit-btn" onclick='openEditModal(<?= json_encode($mu, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT); ?>)'>Edit</button>
-                                        <form action="ITtriplex.php" method="POST" style="display:inline-block; margin-left: 4px;" onsubmit="return confirm('Delete this account?');">
-                                            <input type="hidden" name="action" value="delete_user">
-                                            <input type="hidden" name="user_id" value="<?= (int)$mu['id']; ?>">
-                                            <input type="hidden" name="branch_target" value="makati">
-                                            <button type="submit" class="del-btn">Delete</button>
-                                        </form>
-                                    </td>
-                                </tr>
-                            <?php endforeach; ?>
-                        <?php endif; ?>
-                    </tbody>
-                </table>
-            </div>
-        </div>
-
-        <!-- EDIT USER MODAL -->
-        <div id="editUserModal" style="display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.5); z-index: 1000; align-items: center; justify-content: center;">
-            <div style="background: #ffffff; padding: 30px; border-radius: 16px; max-width: 500px; width: 100%;">
-                <div class="form-header" style="margin-bottom: 16px;">
-                    <div class="badge" style="background-color: #e2e8f0; color: #334155;">EDIT ACCOUNT</div>
-                    <h1>Modify User Details</h1>
-                    <p>Update user information, role, or password below.</p>
+<!-- CREATE ACCOUNT MODAL -->
+<div class="modal fade" id="createUserModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content">
+            <form method="POST">
+                <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
+                <input type="hidden" name="action" value="create_user">
+                <div class="modal-header">
+                    <h5 class="modal-title fw-bold"><i class="fa-solid fa-user-plus text-primary"></i> Create User Account</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
                 </div>
-                <form action="ITtriplex.php" method="POST">
-                    <input type="hidden" name="action" value="update_user">
-                    <input type="hidden" id="edit_user_id" name="user_id">
-                    <div class="form-grid">
-                        <div class="form-group"><label>First Name</label><input type="text" id="edit_firstname" name="firstname" required></div>
-                        <div class="form-group"><label>Last Name</label><input type="text" id="edit_lastname" name="lastname" required></div>
+                <div class="modal-body">
+                    <div class="row g-2 mb-3">
+                        <div class="col-6"><label class="form-label">First Name *</label><input type="text" name="firstname" class="form-control" required></div>
+                        <div class="col-6"><label class="form-label">Last Name *</label><input type="text" name="lastname" class="form-control" required></div>
                     </div>
-                    <div class="form-group"><label>Email Address</label><input type="email" id="edit_email" name="email"></div>
-                    <div class="form-grid">
-                        <div class="form-group"><label>Username</label><input type="text" id="edit_username" name="username" required></div>
-                        <div class="form-group"><label>New Password (Optional)</label><input type="password" name="password" placeholder="Leave blank if unchanged"></div>
+                    <div class="mb-3"><label class="form-label">Email</label><input type="email" name="email" class="form-control"></div>
+                    <div class="row g-2 mb-3">
+                        <div class="col-6"><label class="form-label">Username *</label><input type="text" name="username" class="form-control" required></div>
+                        <div class="col-6"><label class="form-label">Password *</label><input type="password" name="password" class="form-control" minlength="6" required></div>
                     </div>
-                    <div class="form-grid">
-                        <div class="form-group">
-                            <label>Role</label>
-                            <select id="edit_role" name="role" required>
-                                <option value="User">User</option>
+                    <div class="row g-2">
+                        <div class="col-6">
+                            <label class="form-label">Role *</label>
+                            <select name="role" class="form-select">
+                                <option value="Operations">Operations</option>
                                 <option value="Admin">Admin</option>
                                 <option value="IT Support">IT Support</option>
-                                <option value="Operations">Operations</option>
                                 <option value="Logistics">Logistics</option>
+                                <option value="User">User</option>
                             </select>
                         </div>
-                        <div class="form-group">
-                            <label>Branch (for branch-scoped roles)</label>
-                            <select id="edit_branch" name="branch" required>
-                                <option value="Makati Bicutan Hub">Bicutan</option>
-                                <option value="makati">Makati</option>
-                            </select>
-                        </div>
-                    </div>
-                    <div style="display: flex; gap: 10px; margin-top: 10px;">
-                        <button type="submit" class="submit-btn" style="margin-top: 0;">Save Changes</button>
-                        <button type="button" class="edit-btn" onclick="closeEditModal()" style="width: 100%; padding: 12px;">Cancel</button>
-                    </div>
-                </form>
-            </div>
-        </div>
-
-        <!-- MANIFEST TAB -->
-        <div class="container section-box <?= ($active_tab === 'manifest') ? 'active' : ''; ?>" id="boxManifest">
-            <?php if ($msg === 'manifest_updated'): ?>
-                <div class="alert-ok">✅ Successfully updated the Manifesting Code!</div>
-            <?php endif; ?>
-            <div class="form-header">
-                <div class="badge" style="background-color: #f3e8ff; color: #7e22ce;">ADMIN TOOL</div>
-                <h1>Manage Manifest IDs</h1>
-                <p>Select and modify Manifesting Codes for received items.</p>
-            </div>
-            <form action="ITtriplex.php" method="POST" style="background: #f8fafc; padding: 20px; border-radius: 8px; border: 1px solid #e2e8f0; margin-bottom: 24px;">
-                <input type="hidden" name="action" value="secure_manifest_update">
-                <div class="form-grid">
-                    <div class="form-group">
-                        <label>Target Request ID</label>
-                        <input type="number" id="edit_req_id" name="req_id" required readonly style="background: #e2e8f0;">
-                    </div>
-                    <div class="form-group">
-                        <label>New Manifest ID</label>
-                        <input type="text" id="edit_manifest_code" name="manifesting_code" required>
-                    </div>
-                </div>
-                <button type="submit" class="submit-btn" style="background-color: #7e22ce;">Force Update Manifest Record</button>
-            </form>
-            <div class="table-responsive">
-                <table>
-                    <thead>
-                        <tr>
-                            <th>Req ID</th>
-                            <th>Current Manifest Code</th>
-                            <th>Item Name</th>
-                            <th>Company</th>
-                            <th style="text-align: right;">Action</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        <?php if (empty($manifested_items)): ?>
-                            <tr><td colspan="5" style="text-align: center; color: #64748b; padding: 20px;">No manifested items found.</td></tr>
-                        <?php else: ?>
-                            <?php foreach ($manifested_items as $man): ?>
-                                <tr>
-                                    <td><strong><?= (int)$man['id']; ?></strong></td>
-                                    <td><span class="pass-code"><?= e((string)($man['manifesting_code'] ?? 'N/A')); ?></span></td>
-                                    <td><?= e((string)$man['item_name']); ?></td>
-                                    <td><?= e((string)($man['company_name'] ?? 'N/A')); ?></td>
-                                    <td style="text-align: right;">
-                                        <button type="button" class="edit-btn" onclick="loadManifestData(<?= (int)$man['id']; ?>, '<?= e((string)($man['manifesting_code'] ?? '')); ?>')">Edit</button>
-                                    </td>
-                                </tr>
-                            <?php endforeach; ?>
-                        <?php endif; ?>
-                    </tbody>
-                </table>
-            </div>
-        </div>
-
-        <!-- HISTORY DIRECTORY -->
-        <div class="container section-box <?= ($active_tab === 'historyDir') ? 'active' : ''; ?>" id="boxHistoryDir">
-            <div class="header-flex">
-                <div class="form-header">
-                    <div class="badge" style="background-color: #e0f2fe; color: #0369a1;">HUB HISTORY</div>
-                    <h1>Company Directory</h1>
-                    <p>Select a company to view request history.</p>
-                </div>
-                <button type="button" class="edit-btn" onclick="showHistory('all', 'All Companies')">View All Data</button>
-            </div>
-            <div class="table-responsive">
-                <table>
-                    <thead>
-                        <tr>
-                            <th>Company Name</th>
-                            <th style="text-align: center;">Total Requests</th>
-                            <th style="text-align: center;">Total Qty</th>
-                            <th>Latest Update</th>
-                            <th style="text-align: right;">Action</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        <?php if (empty($history_directory)): ?>
-                            <tr><td colspan="5" style="text-align: center; color: #64748b; padding: 20px;">No companies found.</td></tr>
-                        <?php else: ?>
-                            <?php foreach ($history_directory as $hc): ?>
-                                <tr>
-                                    <td><strong><?= e((string)$hc['company_name']); ?></strong></td>
-                                    <td style="text-align: center;"><?= (int)$hc['total_requests']; ?></td>
-                                    <td style="text-align: center;"><?= number_format((float)$hc['total_quantity']); ?></td>
-                                    <td><small style="color: #64748b;"><?= !empty($hc['latest_request']) ? e(date('M d, Y h:i A', strtotime((string)$hc['latest_request']))) : 'N/A'; ?></small></td>
-                                    <td style="text-align: right;">
-                                        <button type="button" class="edit-btn" onclick="showHistory(<?= (int)$hc['id']; ?>, '<?= e((string)$hc['company_name']); ?>')">View History</button>
-                                    </td>
-                                </tr>
-                            <?php endforeach; ?>
-                        <?php endif; ?>
-                    </tbody>
-                </table>
-            </div>
-        </div>
-
-        <!-- HISTORY DETAIL -->
-        <div class="container section-box" id="boxHistoryDetail">
-            <div class="header-flex">
-                <div class="form-header">
-                    <div class="badge" style="background-color: #e0f2fe; color: #0369a1;">HUB HISTORY</div>
-                    <h1 id="historyDisplayTitle">Request History</h1>
-                    <p>Complete track record of requests.</p>
-                </div>
-                <button type="button" class="edit-btn" onclick="switchView('historyDir')">← Back to Directory</button>
-            </div>
-            <div class="table-responsive">
-                <table>
-                    <thead>
-                        <tr>
-                            <th>Req ID</th>
-                            <th>Batch Ref</th>
-                            <th>Item Details</th>
-                            <th>Qty</th>
-                            <th>Status</th>
-                            <th>Date</th>
-                        </tr>
-                    </thead>
-                    <tbody id="historyTableBody">
-                        <?php if (empty($history_data)): ?>
-                            <tr id="noDataRow"><td colspan="6" style="text-align: center; color: #64748b; padding: 20px;">No history found.</td></tr>
-                        <?php else: ?>
-                            <?php foreach ($history_data as $h): ?>
-                                <tr class="history-row" data-comp-id="<?= (int)($h['comp_id'] ?? 0); ?>">
-                                    <td><strong>#<?= (int)$h['id']; ?></strong></td>
-                                    <td><span class="pass-code"><?= e((string)($h['batch_reference'] ?? 'N/A')); ?></span></td>
-                                    <td><?= e((string)$h['item_name']); ?></td>
-                                    <td><strong><?= number_format((float)$h['quantity']); ?></strong></td>
-                                    <td><span class="status-badge status-pend"><?= e((string)($h['status'] ?? 'Pending')); ?></span></td>
-                                    <td><small style="color: #64748b;"><?= !empty($h['created_at']) ? e(date('M d, Y', strtotime((string)$h['created_at']))) : 'N/A'; ?></small></td>
-                                </tr>
-                            <?php endforeach; ?>
-                        <?php endif; ?>
-                    </tbody>
-                </table>
-            </div>
-        </div>
-
-        <!-- SECURITY & ACTIVITY LOGS (STRICTLY IT SUPPORT & ADMIN ONLY) -->
-        <?php if ($canViewSecLogs): ?>
-            <div class="container section-box <?= ($active_tab === 'securityLogs') ? 'active' : ''; ?>" id="boxSecurityLogs">
-                <div class="form-header">
-                    <div class="badge" style="background-color: #fee2e2; color: #991b1b;">IT &amp; ADMIN ONLY</div>
-                    <h1>Security &amp; Account Activity Logs</h1>
-                    <p>Complete audit trail of logins, queries, imports, stock/request actions, and account changes across accounts.</p>
-                </div>
-
-                <form action="ITtriplex.php" method="GET" style="display: grid; grid-template-columns: 1fr 2fr auto; gap: 10px; margin-bottom: 16px;">
-                    <input type="hidden" name="tab" value="securityLogs">
-                    <select name="log_type" style="margin-bottom: 0;">
-                        <option value="">All Event Types</option>
-                        <option value="LOGIN_SUCCESS" <?= $logFilterType === 'LOGIN_SUCCESS' ? 'selected' : ''; ?>>LOGIN_SUCCESS</option>
-                        <option value="LOGIN_FAILED" <?= $logFilterType === 'LOGIN_FAILED' ? 'selected' : ''; ?>>LOGIN_FAILED</option>
-                        <option value="LOGOUT" <?= $logFilterType === 'LOGOUT' ? 'selected' : ''; ?>>LOGOUT</option>
-                        <option value="QUERY_SEARCH" <?= $logFilterType === 'QUERY_SEARCH' ? 'selected' : ''; ?>>QUERY_SEARCH</option>
-                        <option value="IMPORT_COMPANY_CUSTOMER" <?= $logFilterType === 'IMPORT_COMPANY_CUSTOMER' ? 'selected' : ''; ?>>IMPORT_COMPANY_CUSTOMER</option>
-                        <option value="ADD_COMPANY_CUSTOMER" <?= $logFilterType === 'ADD_COMPANY_CUSTOMER' ? 'selected' : ''; ?>>ADD_COMPANY_CUSTOMER</option>
-                        <option value="IMPORT_INVENTORY" <?= $logFilterType === 'IMPORT_INVENTORY' ? 'selected' : ''; ?>>IMPORT_INVENTORY</option>
-                        <option value="ADD_INVENTORY_ITEM" <?= $logFilterType === 'ADD_INVENTORY_ITEM' ? 'selected' : ''; ?>>ADD_INVENTORY_ITEM</option>
-                        <option value="CREATE_REQUEST" <?= $logFilterType === 'CREATE_REQUEST' ? 'selected' : ''; ?>>CREATE_REQUEST</option>
-                        <option value="USER_APPROVED" <?= $logFilterType === 'USER_APPROVED' ? 'selected' : ''; ?>>USER_APPROVED</option>
-                        <option value="USER_UPDATED" <?= $logFilterType === 'USER_UPDATED' ? 'selected' : ''; ?>>USER_UPDATED</option>
-                        <option value="USER_DELETED" <?= $logFilterType === 'USER_DELETED' ? 'selected' : ''; ?>>USER_DELETED</option>
-                        <option value="MANIFEST_UPDATED" <?= $logFilterType === 'MANIFEST_UPDATED' ? 'selected' : ''; ?>>MANIFEST_UPDATED</option>
-                    </select>
-                    <input type="text" name="log_q" value="<?= e($logSearch); ?>" placeholder="Search account, role, branch, IP, or action..." style="margin-bottom: 0;">
-                    <button type="submit" class="edit-btn" style="padding: 10px 18px;">Filter Logs</button>
-                </form>
-
-                <div class="table-responsive">
-                    <table>
-                        <thead>
-                            <tr>
-                                <th>Timestamp</th>
-                                <th>Account</th>
-                                <th>Role</th>
-                                <th>Branch</th>
-                                <th>Event Type</th>
-                                <th>Action Description</th>
-                                <th>IP Address</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            <?php if (empty($securityLogs)): ?>
-                                <tr><td colspan="7" style="text-align: center; color: #64748b; padding: 20px;">No security or activity log entries recorded yet.</td></tr>
-                            <?php else: ?>
-                                <?php foreach ($securityLogs as $lg): ?>
-                                    <tr>
-                                        <td><small style="color: #64748b;"><?= !empty($lg['created_at']) ? e(date('M d, Y h:i:s A', strtotime((string)$lg['created_at']))) : 'N/A'; ?></small></td>
-                                        <td><strong><?= e((string)($lg['username'] ?? 'guest')); ?></strong></td>
-                                        <td><?= e((string)($lg['user_role'] ?? '-')); ?></td>
-                                        <td><?= e((string)($lg['branch_name'] ?? '-')); ?></td>
-                                        <td><span class="pass-code"><?= e((string)($lg['event_type'] ?? '')); ?></span></td>
-                                        <td><?= e((string)($lg['description'] ?? '')); ?></td>
-                                        <td><code><?= e((string)($lg['ip_address'] ?? '-')); ?></code></td>
-                                    </tr>
+                        <div class="col-6">
+                            <label class="form-label">Branch *</label>
+                            <select name="branch" class="form-select">
+                                <?php foreach ($branchesList as $br): ?>
+                                    <option value="<?php echo htmlspecialchars((string)$br['name']); ?>"><?php echo htmlspecialchars((string)$br['name']); ?></option>
                                 <?php endforeach; ?>
-                            <?php endif; ?>
-                        </tbody>
-                    </table>
+                            </select>
+                        </div>
+                    </div>
                 </div>
-            </div>
-        <?php endif; ?>
-
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                    <button type="submit" class="btn btn-primary">Create Account</button>
+                </div>
+            </form>
+        </div>
     </div>
+</div>
 
-    <script>
-        function toggleDropdown(containerId, arrowId) {
-            const dropdown = document.getElementById(containerId);
-            const arrow = document.getElementById(arrowId);
-            const isHidden = dropdown.style.display === "none" || dropdown.style.display === "";
-            dropdown.style.display = isHidden ? "flex" : "none";
-            arrow.textContent = isHidden ? "▲" : "▼";
-        }
+<!-- EDIT ACCOUNT MODAL -->
+<div class="modal fade" id="editUserModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content">
+            <form method="POST">
+                <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
+                <input type="hidden" name="action" value="update_user">
+                <input type="hidden" name="user_id" id="edit_user_id">
+                <input type="hidden" name="return_tab" id="edit_return_tab" value="viewAll">
+                <div class="modal-header">
+                    <h5 class="modal-title fw-bold"><i class="fa-solid fa-user-pen text-primary"></i> Edit User Account</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body">
+                    <div class="row g-2 mb-3">
+                        <div class="col-6"><label class="form-label">First Name *</label><input type="text" name="firstname" id="edit_firstname" class="form-control" required></div>
+                        <div class="col-6"><label class="form-label">Last Name *</label><input type="text" name="lastname" id="edit_lastname" class="form-control" required></div>
+                    </div>
+                    <div class="mb-3"><label class="form-label">Email</label><input type="email" name="email" id="edit_email" class="form-control"></div>
+                    <div class="row g-2 mb-3">
+                        <div class="col-6">
+                            <label class="form-label">Role</label>
+                            <select name="role" id="edit_role" class="form-select">
+                                <option value="Operations">Operations</option>
+                                <option value="Admin">Admin</option>
+                                <option value="IT Support">IT Support</option>
+                                <option value="Logistics">Logistics</option>
+                                <option value="User">User</option>
+                            </select>
+                        </div>
+                        <div class="col-6">
+                            <label class="form-label">Branch</label>
+                            <select name="branch" id="edit_branch" class="form-select">
+                                <?php foreach ($branchesList as $br): ?>
+                                    <option value="<?php echo htmlspecialchars((string)$br['name']); ?>"><?php echo htmlspecialchars((string)$br['name']); ?></option>
+                                <?php endforeach; ?>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="mb-2">
+                        <label class="form-label">New Password (leave blank to keep current)</label>
+                        <input type="password" name="password" class="form-control" minlength="6">
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                    <button type="submit" class="btn btn-primary">Save Changes</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
 
-        function switchView(target) {
-            document.querySelectorAll('.section-box').forEach(box => box.classList.remove('active'));
-            document.querySelectorAll('.sidebar-menu a').forEach(link => link.classList.remove('active-link'));
-
-            const map = {
-                bicutan: ['boxBicutan', 'menuBicutan'],
-                makati: ['boxMakati', 'menuMakati'],
-                viewBicutan: ['boxViewBicutan', 'menuViewBicutan'],
-                viewMakati: ['boxViewMakati', 'menuViewMakati'],
-                catalogImport: ['boxCatalogImport', 'menuCatalogImport'],
-                manifest: ['boxManifest', 'menuManifest'],
-                historyDir: ['boxHistoryDir', 'menuHistoryDir'],
-                historyDetail: ['boxHistoryDetail', 'menuHistoryDir'],
-                pending: ['boxPending', 'menuPending'],
-                securityLogs: ['boxSecurityLogs', 'menuSecurityLogs']
-            };
-
-            if (map[target] && document.getElementById(map[target][0])) {
-                document.getElementById(map[target][0]).classList.add('active');
-                if (document.getElementById(map[target][1])) {
-                    document.getElementById(map[target][1]).classList.add('active-link');
-                }
-            }
-        }
-
-        function openEditModal(userData) {
-            document.getElementById('edit_user_id').value = userData.id;
-
-            let fName = userData.firstname || "";
-            let lName = userData.lastname || "";
-            if (fName === "" && lName === "" && userData.name) {
-                let parts = String(userData.name).split(" ");
-                fName = parts[0] || "";
-                lName = parts.slice(1).join(" ");
-            }
-
-            document.getElementById('edit_firstname').value = fName;
-            document.getElementById('edit_lastname').value = lName;
-            document.getElementById('edit_email').value = userData.email || '';
-            document.getElementById('edit_username').value = userData.username || '';
-            document.getElementById('edit_role').value = userData.role || 'User';
-
-            let branchVal = String(userData.branch || "").toLowerCase();
-            document.getElementById('edit_branch').value = branchVal.includes("bicutan") ? "Makati Bicutan Hub" : "makati";
-
-            document.getElementById('editUserModal').style.display = 'flex';
-        }
-
-        function closeEditModal() {
-            document.getElementById('editUserModal').style.display = 'none';
-        }
-
-        function loadManifestData(reqId, currentCode) {
-            document.getElementById('edit_req_id').value = reqId;
-            document.getElementById('edit_manifest_code').value = currentCode;
-            document.getElementById('edit_manifest_code').focus();
-            window.scrollTo({ top: 0, behavior: 'smooth' });
-        }
-
-        function showHistory(compId, compName) {
-            switchView('historyDetail');
-            document.getElementById('historyDisplayTitle').innerText = "Request History - " + compName;
-
-            let rows = document.querySelectorAll('.history-row');
-            let visibleCount = 0;
-
-            rows.forEach(row => {
-                if (compId === 'all' || String(row.getAttribute('data-comp-id')) === String(compId)) {
-                    row.style.display = '';
-                    visibleCount++;
-                } else {
-                    row.style.display = 'none';
-                }
-            });
-
-            let noDataRow = document.getElementById('noDataRow');
-            if (!noDataRow && visibleCount === 0) {
-                document.getElementById('historyTableBody')
-                    .insertAdjacentHTML('beforeend', '<tr id="noDataRow"><td colspan="6" style="text-align: center; color: #64748b; padding: 20px;">No records found for this company.</td></tr>');
-            } else if (noDataRow && visibleCount > 0) {
-                noDataRow.remove();
-            } else if (noDataRow && visibleCount === 0) {
-                noDataRow.style.display = '';
-            }
-        }
-    </script>
-
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+<script>
+function openEditModal(id, first, last, email, role, branch, returnTab) {
+    document.getElementById('edit_user_id').value = id;
+    document.getElementById('edit_firstname').value = first;
+    document.getElementById('edit_lastname').value = last;
+    document.getElementById('edit_email').value = email;
+    document.getElementById('edit_role').value = role;
+    document.getElementById('edit_branch').value = branch;
+    document.getElementById('edit_return_tab').value = returnTab;
+    new bootstrap.Modal(document.getElementById('editUserModal')).show();
+}
+</script>
 </body>
 </html>
