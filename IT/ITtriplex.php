@@ -64,6 +64,7 @@ $viewCompId   = isset($_GET['company_id']) ? (int)$_GET['company_id'] : 0;
 
 $makatiBranchId  = getBranchIdByName($pdo, 'Makati');
 $bicutanBranchId = getBranchIdByName($pdo, 'Bicutan');
+$currentUserId   = isset($_SESSION['user_id']) ? (int)$_SESSION['user_id'] : null;
 
 // =========================================================
 // POST ACTIONS (USER APPROVAL, CREATE, EDIT, DELETE, MANIFEST, CATALOG, NOTIFICATIONS)
@@ -75,13 +76,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     $action = trim((string)($_POST['action'] ?? ''));
 
-    // 1. Dismiss notification
-    if ($action === 'dismiss_notification') {
+    // 1. Mark notification as SEEN (un-highlighted, kept in notifications list)
+    if ($action === 'mark_seen' || $action === 'dismiss_notification') {
         $notifId = (int)($_POST['notif_id'] ?? 0);
         if ($notifId > 0) {
-            $stmt = $pdo->prepare('UPDATE dbo.branch_notifications SET is_read = 1 WHERE id = :id');
-            $stmt->execute([':id' => $notifId]);
+            markNotificationSeen($pdo, $notifId);
         }
+        header('Location: ?tab=' . urlencode($tab));
+        exit;
+    }
+
+    if ($action === 'mark_all_seen') {
+        markAllNotificationsSeen($pdo, $bicutanBranchId, $currentUserId);
         header('Location: ?tab=' . urlencode($tab));
         exit;
     }
@@ -241,7 +247,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     // 7. Catalog Single Add / Excel-CSV Import
     $targetBranchName = trim((string)($_POST['target_branch_name'] ?? 'Bicutan'));
-    $catalogResult = handleCatalogPostAction($pdo, $targetBranchName);
+    $targetBranchId   = getBranchIdByName($pdo, $targetBranchName);
+    $catalogResult = handleCatalogImportAndAdd($pdo, $targetBranchId, $targetBranchName);
     if ($catalogResult !== null) {
         header('Location: ?tab=catalog&msg=' . urlencode($catalogResult));
         exit;
@@ -353,15 +360,21 @@ if ($tab === 'logs') {
     $securityLogs = $lStmt->fetchAll(PDO::FETCH_ASSOC);
 }
 
-// System-wide unread branch notifications visible to IT / Admin on top-right bell
+// Keep all notifications in the list (seen items are un-highlighted, unseen items are highlighted)
 $allBranchNotifs = $pdo->query(
-    "SELECT TOP 25 n.*, tb.name AS target_branch_name, sb.name AS source_branch_name
+    "SELECT TOP 40 n.*, tb.name AS target_branch_name, sb.name AS source_branch_name
      FROM dbo.branch_notifications n
      LEFT JOIN dbo.branches tb ON n.target_branch_id = tb.id
      LEFT JOIN dbo.branches sb ON n.source_branch_id = sb.id
-     WHERE n.is_read = 0
-     ORDER BY n.created_at DESC"
+     ORDER BY COALESCE(n.is_seen, 0) ASC, n.created_at DESC, n.id DESC"
 )->fetchAll(PDO::FETCH_ASSOC);
+
+$unseenNotifCount = 0;
+foreach ($allBranchNotifs as $bnItem) {
+    if (empty($bnItem['is_seen']) && empty($bnItem['is_read'])) {
+        $unseenNotifCount++;
+    }
+}
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -383,6 +396,8 @@ $allBranchNotifs = $pdo->query(
         .main-content { margin-left: var(--sidebar-width); padding: 24px 28px; }
         .card { border: 1px solid #cbd5e1; border-radius: 8px; background: #ffffff; box-shadow: 0 2px 4px -1px rgba(0, 0, 0, 0.03); }
         .table th { background: #f8fafc; color: #475569; font-weight: 600; font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em; border-bottom: 1px solid #cbd5e1; }
+        .notif-unseen { background: #eff6ff; border-left: 4px solid #2563eb; font-weight: 600; }
+        .notif-seen { background: #ffffff; border-left: 4px solid #e2e8f0; color: #64748b; font-weight: 400; }
     </style>
 </head>
 <body>
@@ -390,7 +405,6 @@ $allBranchNotifs = $pdo->query(
 <div class="sidebar">
     <div class="sidebar-brand"><i class="fa-solid fa-shield-halved text-primary"></i> IT-Triplex Portal</div>
     <ul class="sidebar-menu">
-        <li><a href="../index.php" class="text-primary fw-semibold"><span><i class="fa-solid fa-arrow-left me-2"></i>Back to Dashboard</span></a></li>
         <li class="<?php echo $tab === 'pending' ? 'active' : ''; ?>">
             <a href="?tab=pending"><span><i class="fa-solid fa-user-clock me-2"></i>Pending Approvals</span><?php if (count($pendingUsers) > 0): ?><span class="badge bg-danger"><?php echo count($pendingUsers); ?></span><?php endif; ?></a>
         </li>
@@ -412,7 +426,7 @@ $allBranchNotifs = $pdo->query(
 
 <div class="main-content">
 
-    <!-- TOP BAR WITH BACK TO DASHBOARD + CREATE USER + TOP-RIGHT NOTIFICATION BELL -->
+    <!-- SINGLE BACK TO DASHBOARD BUTTON + CREATE USER + TOP-RIGHT NOTIFICATION BELL -->
     <div class="d-flex justify-content-between align-items-center mb-3 pb-2 border-bottom flex-wrap gap-2">
         <div class="d-flex align-items-center gap-2">
             <a href="../index.php" class="btn btn-outline-secondary btn-sm">
@@ -425,31 +439,45 @@ $allBranchNotifs = $pdo->query(
 
         <div class="dropdown">
             <button class="btn btn-outline-primary btn-sm position-relative" type="button" id="itNotifBtn" data-bs-toggle="dropdown" aria-expanded="false">
-                <i class="fa-solid fa-bell me-1"></i> System Notifications
-                <?php if (!empty($allBranchNotifs)): ?>
-                    <span class="badge bg-danger ms-1"><?php echo count($allBranchNotifs); ?></span>
+                <i class="fa-solid fa-bell me-1"></i> Notifications
+                <?php if ($unseenNotifCount > 0): ?>
+                    <span class="badge bg-danger ms-1"><?php echo $unseenNotifCount; ?></span>
                 <?php endif; ?>
             </button>
-            <ul class="dropdown-menu dropdown-menu-end shadow p-0" aria-labelledby="itNotifBtn" style="width:380px;max-height:420px;overflow-y:auto;">
-                <li class="px-3 py-2 bg-light border-bottom fw-bold small">Branch Alerts &amp; Auto-Transfers</li>
+            <ul class="dropdown-menu dropdown-menu-end shadow p-2" aria-labelledby="itNotifBtn" style="width:390px;max-height:440px;overflow-y:auto;">
+                <li class="d-flex justify-content-between align-items-center px-2 py-1 bg-light border-bottom fw-bold small mb-2">
+                    <span>Branch Alerts &amp; Order Requests (<?php echo count($allBranchNotifs); ?>)</span>
+                    <?php if ($unseenNotifCount > 0): ?>
+                        <form method="POST" class="m-0">
+                            <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
+                            <input type="hidden" name="action" value="mark_all_seen">
+                            <button type="submit" class="btn btn-link btn-sm p-0 text-decoration-none">Mark all seen</button>
+                        </form>
+                    <?php endif; ?>
+                </li>
                 <?php if (empty($allBranchNotifs)): ?>
-                    <li class="px-3 py-3 text-center text-muted small">No unread notifications across branches.</li>
+                    <li class="px-3 py-3 text-center text-muted small">No notifications recorded yet.</li>
                 <?php else: ?>
                     <?php foreach ($allBranchNotifs as $bn): ?>
-                        <li class="px-3 py-2 border-bottom small">
+                        <?php $isSeen = !empty($bn['is_seen']) || !empty($bn['is_read']); ?>
+                        <li class="px-3 py-2 mb-2 rounded border small <?php echo $isSeen ? 'notif-seen' : 'notif-unseen'; ?>">
                             <div class="d-flex justify-content-between align-items-start gap-2">
                                 <div>
                                     <span class="badge bg-secondary"><?php echo htmlspecialchars((string)($bn['target_branch_name'] ?? 'Branch')); ?></span>
                                     <span class="badge <?php echo $bn['notif_type'] === 'LOW_STOCK' ? 'bg-danger' : 'bg-warning text-dark'; ?>"><?php echo htmlspecialchars((string)$bn['notif_type']); ?></span>
-                                    <div class="fw-semibold mt-1"><?php echo htmlspecialchars((string)$bn['title']); ?></div>
-                                    <div class="text-muted"><?php echo htmlspecialchars((string)$bn['message']); ?></div>
+                                    <div class="mt-1"><?php echo htmlspecialchars((string)$bn['title']); ?></div>
+                                    <div><?php echo htmlspecialchars((string)$bn['message']); ?></div>
                                 </div>
-                                <form method="POST" class="m-0">
-                                    <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
-                                    <input type="hidden" name="action" value="dismiss_notification">
-                                    <input type="hidden" name="notif_id" value="<?php echo (int)$bn['id']; ?>">
-                                    <button type="submit" class="btn btn-sm btn-outline-secondary py-0 px-1" title="Dismiss">&times;</button>
-                                </form>
+                                <?php if (!$isSeen): ?>
+                                    <form method="POST" class="m-0">
+                                        <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
+                                        <input type="hidden" name="action" value="mark_seen">
+                                        <input type="hidden" name="notif_id" value="<?php echo (int)$bn['id']; ?>">
+                                        <button type="submit" class="btn btn-sm btn-outline-primary py-0 px-2" style="font-size:0.72rem;">Mark Seen</button>
+                                    </form>
+                                <?php else: ?>
+                                    <span class="badge bg-secondary-subtle text-secondary" style="font-size:0.7rem;">Seen</span>
+                                <?php endif; ?>
                             </div>
                         </li>
                     <?php endforeach; ?>
@@ -694,7 +722,7 @@ $allBranchNotifs = $pdo->query(
                     <h5 class="fw-bold mb-3">Import Customers / Companies (CSV / XLS / XLSX)</h5>
                     <form method="POST" enctype="multipart/form-data">
                         <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
-                        <input type="hidden" name="catalog_action" value="import_companies_excel">
+                        <input type="hidden" name="catalog_action" value="import_company_customer">
                         <div class="mb-3">
                             <label class="form-label">Target Branch</label>
                             <select name="target_branch_name" class="form-select">
@@ -705,7 +733,7 @@ $allBranchNotifs = $pdo->query(
                         </div>
                         <div class="mb-3">
                             <label class="form-label">Spreadsheet File *</label>
-                            <input type="file" name="customer_excel" class="form-control" accept=".csv,.xls,.xlsx" required>
+                            <input type="file" name="company_customer_file" class="form-control" accept=".csv,.xls,.xlsx" required>
                         </div>
                         <button type="submit" class="btn btn-primary">Import Companies</button>
                     </form>
@@ -716,7 +744,7 @@ $allBranchNotifs = $pdo->query(
                     <h5 class="fw-bold mb-3">Import Inventory Items (CSV / XLS / XLSX)</h5>
                     <form method="POST" enctype="multipart/form-data">
                         <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
-                        <input type="hidden" name="catalog_action" value="import_items_excel">
+                        <input type="hidden" name="catalog_action" value="import_inventory_file">
                         <div class="mb-3">
                             <label class="form-label">Target Branch</label>
                             <select name="target_branch_name" class="form-select">
@@ -727,7 +755,7 @@ $allBranchNotifs = $pdo->query(
                         </div>
                         <div class="mb-3">
                             <label class="form-label">Spreadsheet File *</label>
-                            <input type="file" name="item_excel" class="form-control" accept=".csv,.xls,.xlsx" required>
+                            <input type="file" name="inventory_import_file" class="form-control" accept=".csv,.xls,.xlsx" required>
                         </div>
                         <div class="mb-3">
                             <label class="form-label">Default Starting Qty (if file has no Quantity column)</label>

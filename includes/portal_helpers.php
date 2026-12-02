@@ -13,30 +13,61 @@ if (!function_exists('e')) {
     }
 }
 
-function isItOrAdminRole(?string $role = null): bool
-{
-    $r = strtolower(trim((string)($role ?? $_SESSION['role'] ?? $_SESSION['role_name'] ?? '')));
-    return in_array($r, ['admin', 'it support', 'it', 'it supp', 'administrator'], true);
-}
-
-function canViewAllBranchesInventory(): bool
-{
-    if (isItOrAdminRole()) {
-        return true;
+/**
+ * Visibility rule:
+ * - Bicutan branch and Admin/IT Support can view inventory across ALL branches.
+ * - Makati and all other branches can ONLY view their own branch's inventory.
+ */
+if (!function_exists('canViewAllBranchesInventory')) {
+    function canViewAllBranchesInventory(): bool
+    {
+        if (function_exists('isItOrAdminRole') && isItOrAdminRole()) {
+            return true;
+        }
+        $role = strtolower(trim((string)($_SESSION['role'] ?? $_SESSION['role_name'] ?? '')));
+        if (in_array($role, ['admin', 'it support', 'it', 'it supp', 'administrator'], true)) {
+            return true;
+        }
+        $branch = strtolower(trim((string)($_SESSION['branch'] ?? '')));
+        return strpos($branch, 'bicutan') !== false;
     }
-    $branch = strtolower(trim((string)($_SESSION['branch'] ?? '')));
-    return ($branch === 'bicutan' || $branch === 'makati bicutan hub');
 }
 
-function canApproveOrRejectQueues(): bool
-{
-    $role = strtolower(trim((string)($_SESSION['role'] ?? $_SESSION['role_name'] ?? '')));
-    return in_array($role, ['admin', 'operations', 'manager', 'supervisor'], true);
+if (!function_exists('canApproveOrRejectQueues')) {
+    function canApproveOrRejectQueues(): bool
+    {
+        $role = strtolower(trim((string)($_SESSION['role'] ?? $_SESSION['role_name'] ?? '')));
+        return in_array($role, ['admin', 'operations', 'it support', 'it', 'logistics', 'manager', 'supervisor'], true);
+    }
 }
 
-function canViewSecurityLogs(): bool
+if (!function_exists('canViewSecurityLogs')) {
+    if (function_exists('isItOrAdminRole')) {
+        function canViewSecurityLogs(): bool
+        {
+            return isItOrAdminRole();
+        }
+    } else {
+        function canViewSecurityLogs(): bool
+        {
+            $role = strtolower(trim((string)($_SESSION['role'] ?? $_SESSION['role_name'] ?? '')));
+            return in_array($role, ['admin', 'it support', 'it', 'it supp', 'administrator'], true);
+        }
+    }
+}
+
+/**
+ * Sourcing rule by item name:
+ * - BOOKPAPER and CARBONLESS can ONLY be retrieved/replenished from Bicutan.
+ * - COPYPAPER and other items can be retrieved/replenished from any other branch.
+ */
+function getItemReplenishmentPolicy(string $itemName): string
 {
-    return isItOrAdminRole();
+    $upper = strtoupper($itemName);
+    if (strpos($upper, 'BOOKPAPER') !== false || strpos($upper, 'CARBONLESS') !== false) {
+        return 'bicutan_only';
+    }
+    return 'any_other_branch';
 }
 
 function getBranchIdByName(PDO $pdo, string $branchName): int
@@ -127,11 +158,35 @@ function ensurePortalSchema(PDO $pdo): void
                 quantity INT NOT NULL DEFAULT 0,
                 reserved_qty INT NOT NULL DEFAULT 0,
                 safety_stock INT NOT NULL DEFAULT 15,
-                created_at DATETIME2 NOT NULL DEFAULT SYSDATETIME(),
                 updated_at DATETIME2 NOT NULL DEFAULT SYSDATETIME()
             );
         END
     ");
+
+    // Automatically drop any legacy table-wide UNIQUE constraint on dbo.items(item_name)
+    // so Makati and Bicutan can maintain separate branch inventory rows for the same item.
+    try {
+        $uqStmt = $pdo->query("
+            SELECT kc.name
+            FROM sys.key_constraints kc
+            INNER JOIN sys.index_columns ic
+                ON kc.parent_object_id = ic.object_id AND kc.unique_index_id = ic.index_id
+            INNER JOIN sys.columns c
+                ON ic.object_id = c.object_id AND ic.column_id = c.column_id
+            WHERE kc.parent_object_id = OBJECT_ID('dbo.items')
+              AND kc.type = 'UQ'
+            GROUP BY kc.name
+            HAVING COUNT(*) = 1 AND MAX(c.name) = 'item_name'
+        ");
+        if ($uqStmt) {
+            foreach ($uqStmt->fetchAll(PDO::FETCH_COLUMN) as $uqName) {
+                $safeName = str_replace(']', ']]', (string)$uqName);
+                $pdo->exec("ALTER TABLE dbo.items DROP CONSTRAINT [{$safeName}]");
+            }
+        }
+    } catch (Throwable $ex) {
+        error_log('Drop global item_name unique constraint notice: ' . $ex->getMessage());
+    }
 
     $pdo->exec("
         IF OBJECT_ID('dbo.security_logs', 'U') IS NULL
@@ -178,6 +233,18 @@ function ensurePortalSchema(PDO $pdo): void
                 ALTER TABLE {$table} ADD [{$col}] {$def};
         ");
     }
+
+    try {
+        $pdo->exec("
+            IF OBJECT_ID('dbo.items', 'U') IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'UX_items_branch_item_name' AND object_id = OBJECT_ID('dbo.items'))
+            BEGIN
+                CREATE UNIQUE INDEX UX_items_branch_item_name ON dbo.items (branch_id, item_name);
+            END
+        ");
+    } catch (Throwable $ex) {
+        error_log('Create UX_items_branch_item_name notice: ' . $ex->getMessage());
+    }
 }
 
 function ensureNotificationSchema(PDO $pdo): void
@@ -189,18 +256,32 @@ function ensureNotificationSchema(PDO $pdo): void
         BEGIN
             CREATE TABLE dbo.branch_notifications (
                 id INT IDENTITY(1,1) PRIMARY KEY,
+                target_user_id INT NULL,
                 target_branch_id INT NOT NULL,
                 source_branch_id INT NULL,
                 item_id INT NULL,
                 related_request_id INT NULL,
                 notif_type NVARCHAR(50) NOT NULL,
                 title NVARCHAR(200) NOT NULL,
-                message NVARCHAR(600) NOT NULL,
+                message NVARCHAR(700) NOT NULL,
+                is_seen BIT NOT NULL DEFAULT 0,
                 is_read BIT NOT NULL DEFAULT 0,
                 created_at DATETIME2 NOT NULL DEFAULT SYSDATETIME()
             );
         END
     ");
+
+    $notifCols = [
+        ['dbo.branch_notifications', 'target_user_id', 'INT NULL'],
+        ['dbo.branch_notifications', 'is_seen', 'BIT NOT NULL DEFAULT 0'],
+        ['dbo.branch_notifications', 'is_read', 'BIT NOT NULL DEFAULT 0'],
+    ];
+    foreach ($notifCols as [$table, $col, $def]) {
+        $pdo->exec("
+            IF OBJECT_ID('{$table}', 'U') IS NOT NULL AND COL_LENGTH('{$table}', '{$col}') IS NULL
+                ALTER TABLE {$table} ADD [{$col}] {$def};
+        ");
+    }
 }
 
 function logSecurityEvent(
@@ -254,6 +335,105 @@ function logQueryActivity(PDO $pdo, string $context, array $filters = []): void
     logSecurityEvent($pdo, 'QUERY_SEARCH', "{$context} filters: " . implode(', ', $active));
 }
 
+function createPortalNotification(
+    PDO $pdo,
+    int $targetBranchId,
+    string $notifType,
+    string $title,
+    string $message,
+    ?int $sourceBranchId = null,
+    ?int $itemId = null,
+    ?int $relatedRequestId = null,
+    ?int $targetUserId = null
+): void {
+    $stmt = $pdo->prepare(
+        "INSERT INTO dbo.branch_notifications
+         (target_user_id, target_branch_id, source_branch_id, item_id, related_request_id, notif_type, title, message, is_seen, is_read, created_at)
+         VALUES (:uid, :tbid, :sbid, :iid, :reqid, :ntype, :title, :msg, 0, 0, SYSDATETIME())"
+    );
+    $stmt->execute([
+        ':uid'    => $targetUserId,
+        ':tbid'   => max(1, $targetBranchId),
+        ':sbid'   => $sourceBranchId,
+        ':iid'    => $itemId,
+        ':reqid'  => $relatedRequestId,
+        ':ntype'  => $notifType,
+        ':title'  => substr($title, 0, 200),
+        ':msg'    => substr($message, 0, 700),
+    ]);
+}
+
+function notifyOrderRequestStakeholders(
+    PDO $pdo,
+    int $requestingBranchId,
+    string $requestingBranchName,
+    string $itemName,
+    int $qty,
+    int $requestId,
+    string $batchRef,
+    ?int $itemId = null
+): void {
+    $policy = getItemReplenishmentPolicy($itemName);
+    $sourcingRuleText = ($policy === 'bicutan_only')
+        ? 'Bookpaper/Carbonless rule: can only be retrieved from Bicutan branch.'
+        : 'Copypaper/General rule: needs to get stocks from other branches if local stock is short.';
+
+    $title = "New Order Request ({$batchRef})";
+    $msg   = "{$requestingBranchName} requested {$qty} unit(s) of {$itemName}. {$sourcingRuleText}";
+
+    try {
+        $stmt = $pdo->prepare(
+            "SELECT DISTINCT u.id, COALESCE(u.branch_id, :bid1) AS effective_branch_id
+             FROM dbo.users u
+             WHERE COALESCE(u.is_active, 1) = 1
+               AND (
+                   LOWER(LTRIM(RTRIM(COALESCE(u.role_name, u.[role], '')))) IN ('admin', 'operations', 'it support', 'it', 'logistics')
+                   OR u.branch_id = :bid2
+                   OR LOWER(LTRIM(RTRIM(COALESCE(u.branch, '')))) = LOWER(LTRIM(RTRIM(:bname)))
+               )"
+        );
+        $stmt->execute([
+            ':bid1'  => $requestingBranchId,
+            ':bid2'  => $requestingBranchId,
+            ':bname' => $requestingBranchName,
+        ]);
+        $recipients = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+        if (!empty($recipients)) {
+            foreach ($recipients as $rec) {
+                $uid  = (int)$rec['id'];
+                $tbid = (int)$rec['effective_branch_id'] > 0 ? (int)$rec['effective_branch_id'] : $requestingBranchId;
+                createPortalNotification(
+                    $pdo,
+                    $tbid,
+                    'ORDER_REQUEST',
+                    $title,
+                    $msg,
+                    $requestingBranchId,
+                    $itemId,
+                    $requestId,
+                    $uid
+                );
+            }
+            return;
+        }
+    } catch (Throwable $ex) {
+        error_log('notifyOrderRequestStakeholders fallback: ' . $ex->getMessage());
+    }
+
+    createPortalNotification(
+        $pdo,
+        $requestingBranchId,
+        'ORDER_REQUEST',
+        $title,
+        $msg,
+        $requestingBranchId,
+        $itemId,
+        $requestId,
+        null
+    );
+}
+
 function checkAndNotifyLowStock(PDO $pdo, int $itemId): void
 {
     if ($itemId <= 0) {
@@ -288,20 +468,27 @@ function checkAndNotifyLowStock(PDO $pdo, int $itemId): void
          WHERE target_branch_id = :bid
            AND item_id = :iid
            AND notif_type = 'LOW_STOCK'
-           AND is_read = 0"
+           AND COALESCE(is_seen, 0) = 0
+           AND COALESCE(is_read, 0) = 0"
     );
     $dupStmt->execute([':bid' => $branchId, ':iid' => $itemId]);
     if ((int)$dupStmt->fetchColumn() > 0) {
         return;
     }
 
+    $itemName   = (string)$item['item_name'];
     $branchName = (string)($item['branch_name'] ?? 'Branch');
-    $title      = "Low Stock Alert: {$item['item_name']}";
-    $message    = "{$branchName} stock for {$item['item_name']} ({$item['sku']}) is at {$qty} (below threshold of {$threshold}). Please request replenishment.";
+    $policy     = getItemReplenishmentPolicy($itemName);
+    $ruleNote   = ($policy === 'bicutan_only')
+        ? 'Bookpaper/Carbonless rule: can only be retrieved from Bicutan branch.'
+        : 'Copypaper/General rule: needs to get stocks from other branches.';
+
+    $title   = "Low Stock — To Produce: {$itemName}";
+    $message = "{$branchName} stock for {$itemName} ({$item['sku']}) is at {$qty} (below threshold of {$threshold}). Please produce as it is below the threshold. {$ruleNote}";
 
     $ins = $pdo->prepare(
-        "INSERT INTO dbo.branch_notifications (target_branch_id, item_id, notif_type, title, message)
-         VALUES (:bid, :iid, 'LOW_STOCK', :title, :msg)"
+        "INSERT INTO dbo.branch_notifications (target_branch_id, item_id, notif_type, title, message, is_seen, is_read)
+         VALUES (:bid, :iid, 'LOW_STOCK', :title, :msg, 0, 0)"
     );
     $ins->execute([
         ':bid'   => $branchId,
@@ -319,7 +506,7 @@ function deductItemStockSafely(PDO $pdo, int $itemId, int $deductQty): int
 
     $curStmt = $pdo->prepare('SELECT quantity FROM dbo.items WHERE id = :id');
     $curStmt->execute([':id' => $itemId]);
-    $currentQty = max(0, (int)($curStmt->fetchColumn() ?: 0));
+    $currentQty   = max(0, (int)($curStmt->fetchColumn() ?: 0));
     $actualDeduct = min($currentQty, $deductQty);
 
     $upd = $pdo->prepare(
@@ -369,6 +556,7 @@ function processShortfallAndAutoTransfer(
             'shortfall'          => 0,
             'auto_requested_qty' => 0,
             'donor_branches'     => [],
+            'policy'             => 'any_other_branch',
         ];
     }
 
@@ -377,6 +565,7 @@ function processShortfallAndAutoTransfer(
     $reqBranch = (string)($localItem['branch_name'] ?? 'Requesting Branch');
     $extItemId = $localItem['external_item_id'];
     $itemName  = (string)$localItem['item_name'];
+    $policy    = getItemReplenishmentPolicy($itemName);
 
     if (($localQty - $requestedQty) < $threshold) {
         checkAndNotifyLowStock($pdo, $localItemId);
@@ -389,6 +578,7 @@ function processShortfallAndAutoTransfer(
             'shortfall'          => 0,
             'auto_requested_qty' => 0,
             'donor_branches'     => [],
+            'policy'             => $policy,
         ];
     }
 
@@ -409,15 +599,22 @@ function processShortfallAndAutoTransfer(
               (:ext_id IS NOT NULL AND i.external_item_id = :ext_id2)
               OR LOWER(LTRIM(RTRIM(i.item_name))) = LOWER(LTRIM(RTRIM(:iname)))
           )
-        ORDER BY (i.quantity - COALESCE(i.safety_stock, 15)) DESC
     ";
-    $donorStmt = $pdo->prepare($donorSql);
-    $donorStmt->execute([
+    $donorParams = [
         ':req_bid' => $requestingBranchId,
         ':ext_id'  => $extItemId,
         ':ext_id2' => $extItemId,
         ':iname'   => $itemName,
-    ]);
+    ];
+
+    if ($policy === 'bicutan_only') {
+        $donorSql .= " AND LOWER(b.name) LIKE '%bicutan%' ";
+    }
+
+    $donorSql .= " ORDER BY (i.quantity - COALESCE(i.safety_stock, 15)) DESC";
+
+    $donorStmt = $pdo->prepare($donorSql);
+    $donorStmt->execute($donorParams);
     $donors = $donorStmt->fetchAll(PDO::FETCH_ASSOC);
 
     $insTransfer = $pdo->prepare(
@@ -437,8 +634,8 @@ function processShortfallAndAutoTransfer(
 
     $insNotif = $pdo->prepare(
         "INSERT INTO dbo.branch_notifications
-         (target_branch_id, source_branch_id, item_id, related_request_id, notif_type, title, message)
-         VALUES (:target_bid, :source_bid, :iid, :req_id, 'CROSS_BRANCH_REQUEST', :title, :msg)"
+         (target_branch_id, source_branch_id, item_id, related_request_id, notif_type, title, message, is_seen, is_read)
+         VALUES (:target_bid, :source_bid, :iid, :req_id, 'CROSS_BRANCH_REQUEST', :title, :msg, 0, 0)"
     );
 
     foreach ($donors as $d) {
@@ -482,13 +679,31 @@ function processShortfallAndAutoTransfer(
             ':source_bid' => $requestingBranchId,
             ':iid'        => (int)$d['donor_item_id'],
             ':req_id'     => $transferReqId > 0 ? $transferReqId : null,
-            ':title'      => "Incoming Auto-Transfer Request from {$reqBranch}",
-            ':msg'        => "{$reqBranch} is short on {$itemName} and automatically requested {$allocQty} unit(s) from your surplus stock. Please Approve or Reject in Queues.",
+            ':title'      => "Incoming Replenishment Request from {$reqBranch}",
+            ':msg'        => "{$reqBranch} is short on {$itemName} and requested {$allocQty} unit(s) from {$donorName}. Please review in Queues.",
         ]);
 
         $remainingNeed      -= $allocQty;
         $autoRequestedTotal += $allocQty;
         $donorBranches[]     = "{$donorName} ({$allocQty} units)";
+    }
+
+    if (empty($donorBranches)) {
+        $guidanceMsg = ($policy === 'bicutan_only')
+            ? "{$reqBranch} stock for {$itemName} is at {$localQty} (short by {$shortfall}). Bookpaper/Carbonless can only be retrieved from Bicutan branch, and stock is below threshold so please produce more."
+            : "{$reqBranch} stock for {$itemName} is at {$localQty} (short by {$shortfall}). Needs to get stocks from other branches, and please produce more as stock is below threshold.";
+
+        createPortalNotification(
+            $pdo,
+            $requestingBranchId,
+            'SHORTFALL_PENDING',
+            "Needs Stock / To Produce: {$itemName}",
+            $guidanceMsg,
+            null,
+            $localItemId,
+            $parentRequestId > 0 ? $parentRequestId : null,
+            null
+        );
     }
 
     return [
@@ -497,24 +712,80 @@ function processShortfallAndAutoTransfer(
         'shortfall'          => $shortfall,
         'auto_requested_qty' => $autoRequestedTotal,
         'donor_branches'     => $donorBranches,
+        'policy'             => $policy,
     ];
 }
 
-function getBranchUnreadNotifications(PDO $pdo, int $branchId): array
+function markNotificationSeen(PDO $pdo, int $notifId): void
 {
+    if ($notifId <= 0) {
+        return;
+    }
+    $stmt = $pdo->prepare('UPDATE dbo.branch_notifications SET is_seen = 1, is_read = 1 WHERE id = :id');
+    $stmt->execute([':id' => $notifId]);
+}
+
+function markAllNotificationsSeen(PDO $pdo, int $branchId, ?int $userId = null): void
+{
+    if ($userId !== null && $userId > 0) {
+        $stmt = $pdo->prepare(
+            'UPDATE dbo.branch_notifications
+             SET is_seen = 1, is_read = 1
+             WHERE target_user_id = :uid OR (target_user_id IS NULL AND target_branch_id = :bid)'
+        );
+        $stmt->execute([':uid' => $userId, ':bid' => $branchId]);
+        return;
+    }
+    if ($branchId > 0) {
+        $stmt = $pdo->prepare('UPDATE dbo.branch_notifications SET is_seen = 1, is_read = 1 WHERE target_branch_id = :bid');
+        $stmt->execute([':bid' => $branchId]);
+    }
+}
+
+function getBranchNotifications(PDO $pdo, int $branchId, ?int $userId = null): array
+{
+    if ($userId !== null && $userId > 0) {
+        $stmt = $pdo->prepare(
+            "SELECT TOP 40 n.*, sb.name AS source_branch_name
+             FROM dbo.branch_notifications n
+             LEFT JOIN dbo.branches sb ON n.source_branch_id = sb.id
+             WHERE n.target_user_id = :uid OR (n.target_user_id IS NULL AND n.target_branch_id = :bid)
+             ORDER BY COALESCE(n.is_seen, 0) ASC, n.created_at DESC, n.id DESC"
+        );
+        $stmt->execute([':uid' => $userId, ':bid' => $branchId]);
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
     if ($branchId <= 0) {
         return [];
     }
 
     $stmt = $pdo->prepare(
-        "SELECT TOP 25 n.*, sb.name AS source_branch_name
+        "SELECT TOP 40 n.*, sb.name AS source_branch_name
          FROM dbo.branch_notifications n
          LEFT JOIN dbo.branches sb ON n.source_branch_id = sb.id
-         WHERE n.target_branch_id = :bid AND n.is_read = 0
-         ORDER BY n.created_at DESC"
+         WHERE n.target_branch_id = :bid
+         ORDER BY COALESCE(n.is_seen, 0) ASC, n.created_at DESC, n.id DESC"
     );
     $stmt->execute([':bid' => $branchId]);
     return $stmt->fetchAll(PDO::FETCH_ASSOC);
+}
+
+function getBranchUnreadNotifications(PDO $pdo, int $branchId, ?int $userId = null): array
+{
+    $all = getBranchNotifications($pdo, $branchId, $userId);
+    return array_values(array_filter($all, static fn(array $n): bool => empty($n['is_seen']) && empty($n['is_read'])));
+}
+
+function countUnseenNotifications(array $notifications): int
+{
+    $count = 0;
+    foreach ($notifications as $n) {
+        if (empty($n['is_seen']) && empty($n['is_read'])) {
+            $count++;
+        }
+    }
+    return $count;
 }
 
 function getPendingReplenishmentsForSourceBranch(PDO $pdo, int $sourceBranchId): array
@@ -825,231 +1096,375 @@ function parseImportRows(string $tmpPath, string $originalName): array
         return $out;
     }
 
-    throw new RuntimeException('Legacy binary .xls file detected without PhpSpreadsheet. Save the file as .xlsx or .csv in Excel and upload again.');
+    throw new RuntimeException('Legacy binary .xls file detected without PhpSpreadsheet. Save as .xlsx or .csv and re-upload.');
 }
 
-function handleCatalogPostAction(PDO $pdo, string $activeBranchName): ?string
+function findUploadedCatalogFile(array $preferredKeys): ?array
 {
-    $catalogAction = trim((string)($_POST['catalog_action'] ?? ''));
-    if ($catalogAction === '') {
+    foreach ($preferredKeys as $key) {
+        if (!empty($_FILES[$key]['tmp_name'])) {
+            return $_FILES[$key];
+        }
+    }
+    foreach ($_FILES as $finfo) {
+        if (is_array($finfo) && !empty($finfo['tmp_name'])) {
+            return $finfo;
+        }
+    }
+    return null;
+}
+
+function handleCatalogImportAndAdd(PDO $pdo, ?int $branchId, string $branchLabel): ?string
+{
+    if ($_SERVER['REQUEST_METHOD'] !== 'POST' || empty($_POST['catalog_action'])) {
         return null;
     }
 
-    $branchId  = getBranchIdByName($pdo, $activeBranchName);
-    $createdBy = (string)($_SESSION['name'] ?? $_SESSION['username'] ?? $activeBranchName);
-    $prefix    = strtoupper(substr(preg_replace('/[^A-Za-z]/', '', $activeBranchName) ?: 'BR', 0, 3));
+    @set_time_limit(300);
+    $rawAction = strtolower(trim((string)$_POST['catalog_action']));
+    $actor     = (string)($_SESSION['name'] ?? $_SESSION['username'] ?? 'User');
+    $resolvedBranchId = ($branchId !== null && $branchId > 0) ? $branchId : getBranchIdByName($pdo, $branchLabel);
 
-    if ($catalogAction === 'add_single_company' || $catalogAction === 'add_company_customer') {
-        $companyName = trim((string)($_POST['company_name'] ?? ''));
-        $extCustId   = (isset($_POST['external_customer_id']) && $_POST['external_customer_id'] !== '')
+    $uploadedItemFile = findUploadedCatalogFile(['inventory_import_file', 'item_excel', 'import_file', 'file']);
+    $uploadedCompFile = findUploadedCatalogFile(['company_customer_file', 'customer_excel', 'import_file', 'file']);
+
+    $isSingleItem = in_array($rawAction, [
+        'add_inventory_item', 'add_single_item', 'add_item_single', 'add_item',
+    ], true);
+
+    $isSingleCompany = !$isSingleItem && in_array($rawAction, [
+        'add_company_customer', 'add_single_company', 'add_company_single', 'add_company',
+    ], true);
+
+    $isItemImport = !$isSingleItem && !$isSingleCompany && (
+        in_array($rawAction, ['import_inventory_file', 'import_items_excel', 'import_inventory', 'import_items'], true)
+        || !empty($_FILES['inventory_import_file']['tmp_name'])
+        || !empty($_FILES['item_excel']['tmp_name'])
+    );
+
+    $isCompanyImport = !$isSingleItem && !$isSingleCompany && !$isItemImport && (
+        in_array($rawAction, ['import_company_customer', 'import_companies_excel', 'import_company', 'import_companies'], true)
+        || !empty($_FILES['company_customer_file']['tmp_name'])
+        || !empty($_FILES['customer_excel']['tmp_name'])
+    );
+
+    if ($isSingleCompany) {
+        $name  = trim((string)($_POST['company_name'] ?? ''));
+        $extId = (($_POST['external_customer_id'] ?? '') !== '' && ctype_digit((string)$_POST['external_customer_id']))
             ? (int)$_POST['external_customer_id']
             : null;
 
-        if ($companyName === '' || $companyName === '.') {
-            return 'error_company_name_required';
+        if ($name === '' || $name === '.') {
+            return 'error_empty_name';
         }
 
-        $chk = $pdo->prepare('SELECT TOP (1) id FROM dbo.companies WHERE LOWER(company_name) = LOWER(:cname)');
-        $chk->execute([':cname' => $companyName]);
+        $chk = $pdo->prepare('SELECT TOP 1 id FROM dbo.companies WHERE LOWER(company_name) = LOWER(:name)');
+        $chk->execute([':name' => $name]);
         if ($chk->fetchColumn() !== false) {
-            return 'company_exists';
+            return 'error_duplicate';
         }
 
-        $ins = $pdo->prepare(
-            'INSERT INTO dbo.companies (external_customer_id, company_name, branch_id, created_by, created_at)
-             VALUES (:ext_id, :cname, :bid, :cby, SYSDATETIME())'
+        $stmt = $pdo->prepare(
+            'INSERT INTO dbo.companies (external_customer_id, company_name, branch_id, created_by)
+             VALUES (:ext_id, :name, :bid, :by)'
         );
-        $ins->execute([
-            ':ext_id' => $extCustId,
-            ':cname'  => substr($companyName, 0, 250),
-            ':bid'    => $branchId,
-            ':cby'    => $createdBy,
+        $stmt->execute([
+            ':ext_id' => $extId,
+            ':name'   => substr($name, 0, 250),
+            ':bid'    => $resolvedBranchId,
+            ':by'     => $actor,
         ]);
-        logSecurityEvent($pdo, 'ADD_COMPANY_CUSTOMER', "Added company '{$companyName}' in {$activeBranchName}");
+
+        logSecurityEvent($pdo, 'ADD_COMPANY_CUSTOMER', "Added company/customer '{$name}' in {$branchLabel}");
         return 'company_added';
     }
 
-    if ($catalogAction === 'add_single_item' || $catalogAction === 'add_inventory_item') {
-        $desc      = trim((string)($_POST['item_description'] ?? ''));
-        $extItemId = (isset($_POST['external_item_id']) && $_POST['external_item_id'] !== '')
+    if ($isSingleItem) {
+        $desc   = trim((string)($_POST['item_description'] ?? $_POST['item_name'] ?? ''));
+        $sku    = trim((string)($_POST['sku'] ?? ''));
+        $catId  = (($_POST['category_id'] ?? '') !== '' && is_numeric($_POST['category_id'])) ? (int)$_POST['category_id'] : 2;
+        $qty    = max(0, (int)($_POST['quantity'] ?? 0));
+        $safety = max(0, (int)($_POST['safety_stock'] ?? 15));
+        $extId  = (($_POST['external_item_id'] ?? '') !== '' && ctype_digit((string)$_POST['external_item_id']))
             ? (int)$_POST['external_item_id']
             : null;
-        $catId     = max(1, (int)($_POST['category_id'] ?? 2));
-        $qty       = max(0, (int)($_POST['quantity'] ?? 0));
-        $sku       = trim((string)($_POST['sku'] ?? ''));
-        if ($sku === '') {
-            $sku = $extItemId !== null
-                ? ($prefix . '-' . $extItemId)
-                : ($prefix . '-' . strtoupper(substr(bin2hex(random_bytes(3)), 0, 6)));
-        }
 
         if ($desc === '') {
-            return 'error_item_desc_required';
+            return 'error_empty_item';
+        }
+        if ($sku === '') {
+            $sku = strtoupper(substr($branchLabel, 0, 3)) . '-' . strtoupper(substr(bin2hex(random_bytes(3)), 0, 6));
         }
 
-        $ins = $pdo->prepare(
-            'INSERT INTO dbo.items
-             (external_item_id, sku, item_name, category_id, branch_id, quantity, safety_stock, created_at, updated_at)
-             VALUES (:ext_id, :sku, :name, :cat_id, :bid, :qty, 15, SYSDATETIME(), SYSDATETIME())'
+        $stmt = $pdo->prepare(
+            'INSERT INTO dbo.items (external_item_id, sku, item_name, category_id, branch_id, quantity, reserved_qty, safety_stock, updated_at)
+             VALUES (:ext_id, :sku, :name, :cat_id, :bid, :qty, 0, :safety, SYSDATETIME())'
         );
-        $ins->execute([
-            ':ext_id' => $extItemId,
+        $stmt->execute([
+            ':ext_id' => $extId,
             ':sku'    => substr($sku, 0, 95),
             ':name'   => substr($desc, 0, 250),
             ':cat_id' => $catId,
-            ':bid'    => $branchId,
+            ':bid'    => $resolvedBranchId,
             ':qty'    => $qty,
+            ':safety' => $safety,
         ]);
-        $newItemId = (int)($pdo->lastInsertId() ?: 0);
-        if ($newItemId > 0) {
-            checkAndNotifyLowStock($pdo, $newItemId);
+
+        $newId = (int)($pdo->lastInsertId() ?: 0);
+        if ($newId > 0) {
+            checkAndNotifyLowStock($pdo, $newId);
         }
-        logSecurityEvent($pdo, 'ADD_INVENTORY_ITEM', "Added item '{$desc}' (Qty: {$qty}) in {$activeBranchName}");
+
+        logSecurityEvent($pdo, 'ADD_INVENTORY_ITEM', "Added item '{$desc}' (Qty: {$qty}) in {$branchLabel}");
         return 'item_added';
     }
 
-    if ($catalogAction === 'import_companies_excel' || $catalogAction === 'import_company_customer') {
-        $fileKey = isset($_FILES['customer_excel']) ? 'customer_excel' : 'company_customer_file';
-        if (empty($_FILES[$fileKey]['tmp_name']) || ($_FILES[$fileKey]['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
-            return 'error_upload_error';
-        }
-        try {
-            $rows = parseImportRows($_FILES[$fileKey]['tmp_name'], (string)$_FILES[$fileKey]['name']);
-        } catch (Throwable $ex) {
-            $_SESSION['import_error_detail'] = $ex->getMessage();
-            return 'error_unsupported_spreadsheet';
+    if ($isItemImport) {
+        if ($uploadedItemFile === null || (int)($uploadedItemFile['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+            $errCode = (int)($uploadedItemFile['error'] ?? -1);
+            $_SESSION['import_error_detail'] = "Upload failed (PHP upload error code: {$errCode}).";
+            return 'error_upload';
         }
 
-        $companyNameHeaders = ['CustomerName', 'customer_name', 'CompanyName', 'company_name', 'Name', 'Company', 'Customer'];
-        $customerIdHeaders  = ['CustomerID', 'customer_id', 'CompanyID', 'company_id', 'ID'];
-        if (!empty($rows) && !hasMatchingHeader($rows[0], $companyNameHeaders)) {
-            $_SESSION['import_error_detail'] = 'Missing CustomerName / CompanyName column. Found: ' . implode(', ', array_keys($rows[0]));
+        try {
+            $rows = parseImportRows((string)$uploadedItemFile['tmp_name'], (string)$uploadedItemFile['name']);
+        } catch (Throwable $e) {
+            $_SESSION['import_error_detail'] = $e->getMessage();
+            error_log('Inventory import parse failed: ' . $e->getMessage());
+            return 'error_parser';
+        }
+
+        if (empty($rows)) {
+            $_SESSION['import_error_detail'] = 'The uploaded inventory file had no readable data rows.';
+            return 'error_empty_file';
+        }
+
+        $itemDescHeaders = [
+            'InventoryItemDescription', 'inventory_item_description', 'inventory item description',
+            'ItemDescription', 'item_description', 'item description',
+            'ItemName', 'item_name', 'item name',
+            'Description', 'description', 'ProductName', 'product_name', 'Name',
+        ];
+        $itemIdHeaders = [
+            'InventoryItemID', 'inventory_item_id', 'inventory item id',
+            'ItemID', 'item_id', 'item id', 'SKU', 'sku', 'ID', 'Id',
+        ];
+        $categoryIdHeaders = [
+            'InventoryCategoryID', 'inventory_category_id', 'inventory category id',
+            'CategoryID', 'category_id', 'category id', 'Category', 'category',
+        ];
+        $qtyHeaders = [
+            'Quantity', 'quantity', 'Qty', 'qty', 'Stock', 'stock',
+        ];
+        $safetyHeaders = [
+            'SafetyStock', 'safety_stock', 'safety stock', 'Threshold', 'threshold',
+        ];
+
+        if (!hasMatchingHeader($rows[0], $itemDescHeaders)) {
+            $detectedCols = implode(', ', array_keys($rows[0]));
+            $_SESSION['import_error_detail'] = "Expected InventoryItemDescription column, but found: [{$detectedCols}].";
             return 'error_wrong_columns';
         }
 
-        $inserted = 0;
-        $skipped  = 0;
-        $pdo->beginTransaction();
-        try {
-            $chk = $pdo->prepare('SELECT TOP (1) id FROM dbo.companies WHERE LOWER(company_name) = LOWER(:cname)');
-            $ins = $pdo->prepare(
-                'INSERT INTO dbo.companies (external_customer_id, company_name, branch_id, created_by, created_at)
-                 VALUES (:ext_id, :cname, :bid, :cby, SYSDATETIME())'
-            );
-
-            foreach ($rows as $row) {
-                $cname = substr(pickRowValue($row, $companyNameHeaders), 0, 250);
-                $extIdRaw = pickRowValue($row, $customerIdHeaders);
-                if ($cname === '' || $cname === '.' || preg_match('/^\d+$/', $cname)) {
-                    $skipped++;
-                    continue;
-                }
-                $chk->execute([':cname' => $cname]);
-                if ($chk->fetchColumn() !== false) {
-                    $skipped++;
-                    continue;
-                }
-                $ins->execute([
-                    ':ext_id' => ($extIdRaw !== '' && is_numeric($extIdRaw)) ? (int)$extIdRaw : null,
-                    ':cname'  => $cname,
-                    ':bid'    => $branchId,
-                    ':cby'    => $createdBy,
-                ]);
-                $inserted++;
+        // Track existing items per branch so Bicutan and Makati can each maintain separate rows
+        $existingBranchItems = [];
+        $existingSkus        = [];
+        $itemStmt = $pdo->query("SELECT LOWER(item_name) AS nm, LOWER(COALESCE(sku, '')) AS sk, branch_id FROM dbo.items");
+        foreach ($itemStmt->fetchAll(PDO::FETCH_ASSOC) as $rowDb) {
+            $dbName = (string)$rowDb['nm'];
+            $dbSku  = (string)$rowDb['sk'];
+            $dbBid  = $rowDb['branch_id'] !== null ? (int)$rowDb['branch_id'] : 0;
+            $existingBranchItems[$dbBid . '|' . $dbName] = true;
+            if ($dbSku !== '') {
+                $existingSkus[$dbSku] = true;
             }
-            $pdo->commit();
-        } catch (Throwable $ex) {
-            if ($pdo->inTransaction()) {
-                $pdo->rollBack();
-            }
-            error_log('Company import error: ' . $ex->getMessage());
-            return 'error_import_failed';
         }
 
-        $_SESSION['import_summary'] = "Imported {$inserted} companies/customers (skipped {$skipped}) into {$activeBranchName}.";
-        logSecurityEvent($pdo, 'IMPORT_COMPANY_CUSTOMER', $_SESSION['import_summary']);
-        return 'import_success';
-    }
+        $defaultQty    = max(0, (int)($_POST['default_qty'] ?? $_POST['default_import_qty'] ?? 0));
+        $defaultSafety = max(0, (int)($_POST['default_safety_stock'] ?? 15));
+        $prefix        = strtoupper(substr($branchLabel, 0, 3));
+        $inserted      = 0;
+        $skipped       = 0;
+        $insertedIds   = [];
 
-    if ($catalogAction === 'import_items_excel' || $catalogAction === 'import_inventory_file') {
-        $fileKey = isset($_FILES['item_excel']) ? 'item_excel' : 'inventory_import_file';
-        if (empty($_FILES[$fileKey]['tmp_name']) || ($_FILES[$fileKey]['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
-            return 'error_upload_error';
-        }
-        try {
-            $rows = parseImportRows($_FILES[$fileKey]['tmp_name'], (string)$_FILES[$fileKey]['name']);
-        } catch (Throwable $ex) {
-            $_SESSION['import_error_detail'] = $ex->getMessage();
-            return 'error_unsupported_spreadsheet';
-        }
-
-        $itemDescHeaders   = ['InventoryItemDescription', 'inventory_item_description', 'ItemDescription', 'ItemName', 'Description', 'Name'];
-        $itemIdHeaders     = ['InventoryItemID', 'inventory_item_id', 'ItemID', 'SKU', 'ID'];
-        $categoryIdHeaders = ['InventoryCategoryID', 'inventory_category_id', 'CategoryID', 'Category'];
-        $qtyHeaders        = ['Quantity', 'quantity', 'Qty', 'qty', 'Stock', 'stock'];
-
-        if (!empty($rows) && !hasMatchingHeader($rows[0], $itemDescHeaders)) {
-            $_SESSION['import_error_detail'] = 'Missing InventoryItemDescription column. Found: ' . implode(', ', array_keys($rows[0]));
-            return 'error_wrong_columns';
-        }
-
-        $defaultQty = max(0, (int)($_POST['default_import_qty'] ?? $_POST['default_qty'] ?? 0));
-        $inserted   = 0;
-        $skipped    = 0;
+        $ins = $pdo->prepare(
+            'INSERT INTO dbo.items (external_item_id, sku, item_name, category_id, branch_id, quantity, reserved_qty, safety_stock, updated_at)
+             VALUES (:ext_id, :sku, :name, :cat_id, :bid, :qty, 0, :safety, SYSDATETIME())'
+        );
 
         $pdo->beginTransaction();
         try {
-            $ins = $pdo->prepare(
-                'INSERT INTO dbo.items
-                 (external_item_id, sku, item_name, category_id, branch_id, quantity, safety_stock, created_at, updated_at)
-                 VALUES (:ext_id, :sku, :name, :cat_id, :bid, :qty, 15, SYSDATETIME(), SYSDATETIME())'
-            );
-
-            foreach ($rows as $row) {
-                $desc = substr(pickRowValue($row, $itemDescHeaders), 0, 250);
+            foreach ($rows as $r) {
+                $desc = substr(pickRowValue($r, $itemDescHeaders), 0, 250);
                 if ($desc === '' || preg_match('/^\d+$/', $desc)) {
                     $skipped++;
                     continue;
                 }
 
-                $extRaw = pickRowValue($row, $itemIdHeaders);
-                $catRaw = pickRowValue($row, $categoryIdHeaders);
-                $qtyRaw = pickRowValue($row, $qtyHeaders);
+                $lowerDesc = strtolower($desc);
+                $branchKey = $resolvedBranchId . '|' . $lowerDesc;
+                if (isset($existingBranchItems[$branchKey])) {
+                    $skipped++;
+                    continue;
+                }
+
+                $extRaw    = pickRowValue($r, $itemIdHeaders);
+                $catRaw    = pickRowValue($r, $categoryIdHeaders);
+                $qtyRaw    = pickRowValue($r, $qtyHeaders);
+                $safetyRaw = pickRowValue($r, $safetyHeaders);
 
                 $extId  = ($extRaw !== '' && is_numeric($extRaw)) ? (int)$extRaw : null;
-                $catId  = ($catRaw !== '' && is_numeric($catRaw)) ? max(1, (int)$catRaw) : 2;
+                $catId  = ($catRaw !== '' && is_numeric($catRaw)) ? (int)$catRaw : 2;
                 $rowQty = ($qtyRaw !== '' && is_numeric($qtyRaw)) ? max(0, (int)$qtyRaw) : $defaultQty;
+                $rowSaf = ($safetyRaw !== '' && is_numeric($safetyRaw)) ? max(0, (int)$safetyRaw) : $defaultSafety;
                 $sku    = $extId !== null
                     ? ($prefix . '-' . $extId)
                     : ($prefix . '-' . strtoupper(substr(bin2hex(random_bytes(3)), 0, 6)));
+
+                if (isset($existingSkus[strtolower($sku)])) {
+                    $sku = $sku . '-' . strtoupper(substr(bin2hex(random_bytes(2)), 0, 4));
+                }
 
                 $ins->execute([
                     ':ext_id' => $extId,
                     ':sku'    => substr($sku, 0, 95),
                     ':name'   => $desc,
                     ':cat_id' => $catId,
-                    ':bid'    => $branchId,
+                    ':bid'    => $resolvedBranchId,
                     ':qty'    => $rowQty,
+                    ':safety' => $rowSaf,
                 ]);
-                $newItemId = (int)($pdo->lastInsertId() ?: 0);
-                if ($newItemId > 0) {
-                    checkAndNotifyLowStock($pdo, $newItemId);
+
+                $newId = (int)($pdo->lastInsertId() ?: 0);
+                if ($newId > 0) {
+                    $insertedIds[] = $newId;
                 }
+
+                $existingBranchItems[$branchKey] = true;
+                $existingSkus[strtolower($sku)] = true;
                 $inserted++;
             }
             $pdo->commit();
-        } catch (Throwable $ex) {
+        } catch (Throwable $e) {
             if ($pdo->inTransaction()) {
                 $pdo->rollBack();
             }
-            error_log('Item import error: ' . $ex->getMessage());
-            return 'error_import_failed';
+            $_SESSION['import_error_detail'] = 'Database error during Inventory import: ' . $e->getMessage();
+            error_log('Inventory import failed: ' . $e->getMessage());
+            return 'error_import';
         }
 
-        $_SESSION['import_summary'] = "Imported {$inserted} inventory items (skipped {$skipped}) into {$activeBranchName}.";
-        logSecurityEvent($pdo, 'IMPORT_INVENTORY', $_SESSION['import_summary']);
+        foreach ($insertedIds as $iid) {
+            checkAndNotifyLowStock($pdo, $iid);
+        }
+
+        $_SESSION['import_summary'] = "Inventory import ({$branchLabel}): {$inserted} items added, {$skipped} skipped.";
+        logSecurityEvent(
+            $pdo,
+            'IMPORT_INVENTORY',
+            "Imported {$inserted} inventory items (skipped {$skipped}) in {$branchLabel} from " . basename((string)$uploadedItemFile['name'])
+        );
+        return 'import_success';
+    }
+
+    if ($isCompanyImport) {
+        if ($uploadedCompFile === null || (int)($uploadedCompFile['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+            $errCode = (int)($uploadedCompFile['error'] ?? -1);
+            $_SESSION['import_error_detail'] = "Upload failed (PHP upload error code: {$errCode}).";
+            return 'error_upload';
+        }
+
+        try {
+            $rows = parseImportRows((string)$uploadedCompFile['tmp_name'], (string)$uploadedCompFile['name']);
+        } catch (Throwable $e) {
+            $_SESSION['import_error_detail'] = $e->getMessage();
+            error_log('Company/Customer import parse failed: ' . $e->getMessage());
+            return 'error_parser';
+        }
+
+        if (empty($rows)) {
+            $_SESSION['import_error_detail'] = 'The uploaded file had no readable data rows.';
+            return 'error_empty_file';
+        }
+
+        $companyNameHeaders = [
+            'CustomerName', 'customer_name', 'customer name',
+            'CompanyName', 'company_name', 'company name',
+            'Company', 'Customer', 'Name', 'ClientName', 'client_name',
+        ];
+        $customerIdHeaders = [
+            'CustomerID', 'customer_id', 'customer id',
+            'CompanyID', 'company_id', 'company id', 'ID', 'Id',
+        ];
+
+        if (!hasMatchingHeader($rows[0], $companyNameHeaders)) {
+            $detectedCols = implode(', ', array_keys($rows[0]));
+            $_SESSION['import_error_detail'] = "Expected CustomerName / CompanyName column, but found: [{$detectedCols}].";
+            return 'error_wrong_columns';
+        }
+
+        $existingNames = [];
+        foreach ($pdo->query('SELECT LOWER(company_name) FROM dbo.companies')->fetchAll(PDO::FETCH_COLUMN) as $en) {
+            $existingNames[(string)$en] = true;
+        }
+
+        $inserted = 0;
+        $skipped  = 0;
+        $ins      = $pdo->prepare(
+            'INSERT INTO dbo.companies (external_customer_id, company_name, branch_id, created_by)
+             VALUES (:ext_id, :name, :bid, :by)'
+        );
+
+        $pdo->beginTransaction();
+        try {
+            foreach ($rows as $r) {
+                $name  = substr(pickRowValue($r, $companyNameHeaders), 0, 250);
+                $idRaw = pickRowValue($r, $customerIdHeaders);
+
+                if ($name === '' || $name === '.' || preg_match('/^\d+$/', $name)) {
+                    $skipped++;
+                    continue;
+                }
+
+                $lowerKey = strtolower($name);
+                if (isset($existingNames[$lowerKey])) {
+                    $skipped++;
+                    continue;
+                }
+
+                $ins->execute([
+                    ':ext_id' => ($idRaw !== '' && is_numeric($idRaw)) ? (int)$idRaw : null,
+                    ':name'   => $name,
+                    ':bid'    => $resolvedBranchId,
+                    ':by'     => $actor,
+                ]);
+                $existingNames[$lowerKey] = true;
+                $inserted++;
+            }
+            $pdo->commit();
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            $_SESSION['import_error_detail'] = 'Database error during Customer import: ' . $e->getMessage();
+            error_log('Company/Customer import failed: ' . $e->getMessage());
+            return 'error_import';
+        }
+
+        $_SESSION['import_summary'] = "Company/Customer import ({$branchLabel}): {$inserted} added, {$skipped} skipped.";
+        logSecurityEvent(
+            $pdo,
+            'IMPORT_COMPANY_CUSTOMER',
+            "Imported {$inserted} companies/customers (skipped {$skipped}) in {$branchLabel} from " . basename((string)$uploadedCompFile['name'])
+        );
         return 'import_success';
     }
 
     return null;
+}
+
+function handleCatalogPostAction(PDO $pdo, string $activeBranchName): ?string
+{
+    $branchId = getBranchIdByName($pdo, $activeBranchName);
+    return handleCatalogImportAndAdd($pdo, $branchId, $activeBranchName);
 }
