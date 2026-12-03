@@ -438,8 +438,8 @@ if (isset($_POST['action']) && $_POST['action'] === 'submit_bulk_request') {
         die('Invalid CSRF token.');
     }
 
-    $requested_by   = (string)($_SESSION['name'] ?? 'Makati Hub User');
-    $company_id     = isset($_POST['company_id']) ? (int)$_POST['company_id'] : 0;
+    $requested_by   = (string)($_SESSION['name'] ?? $_SESSION['username'] ?? 'Makati Hub User');
+    $company_id     = isset($_POST['company_id']) && $_POST['company_id'] !== '' ? (int)$_POST['company_id'] : 0;
     $new_company    = isset($_POST['new_company']) ? trim((string)$_POST['new_company']) : '';
     $priority       = isset($_POST['priority']) ? (string)$_POST['priority'] : 'Willing to Wait';
     $target_date    = !empty($_POST['target_date']) ? (string)$_POST['target_date'] : date('Y-m-d', strtotime('+7 days'));
@@ -468,7 +468,7 @@ if (isset($_POST['action']) && $_POST['action'] === 'submit_bulk_request') {
     for ($i = 0, $n = count($quantities); $i < $n; $i++) {
         $qty    = (int)($quantities[$i] ?? 0);
         $r_type = (string)($req_types[$i] ?? 'STANDARD');
-        $c_of   = trim((string)($_SESSION['name'] ?? 'Makati Hub User'));
+        $c_of   = trim((string)($_SESSION['name'] ?? $_SESSION['username'] ?? 'Makati Hub User'));
 
         if ($qty <= 0) {
             header('Location: ?tab=create&msg=invalid_qty');
@@ -505,15 +505,18 @@ if (isset($_POST['action']) && $_POST['action'] === 'submit_bulk_request') {
             } else {
                 $ins_comp = $pdo->prepare(
                     'INSERT INTO dbo.companies (company_name, branch_id, created_by)
-                     VALUES (:company_name, :branch_id, :created_by);
-                     SELECT CAST(SCOPE_IDENTITY() AS INT);'
+                     VALUES (:company_name, :branch_id, :created_by)'
                 );
                 $ins_comp->execute([
                     ':company_name' => $new_company,
                     ':branch_id'    => $makatiBranchId,
                     ':created_by'   => $requested_by,
                 ]);
-                $company_id = (int)$ins_comp->fetchColumn();
+                $company_id = (int)($pdo->lastInsertId() ?: 0);
+                if ($company_id <= 0) {
+                    $chk_stmt->execute([':company_name' => $new_company]);
+                    $company_id = (int)($chk_stmt->fetchColumn() ?: 0);
+                }
             }
         }
 
@@ -525,7 +528,7 @@ if (isset($_POST['action']) && $_POST['action'] === 'submit_bulk_request') {
         );
         $trans_stmt->execute([
             ':batch_reference' => $batch_ref,
-            ':company_id'      => $company_id,
+            ':company_id'      => $company_id > 0 ? $company_id : null,
             ':requested_by'    => $requested_by,
             ':priority'        => $priority,
             ':target_date'     => $target_date,
@@ -539,8 +542,11 @@ if (isset($_POST['action']) && $_POST['action'] === 'submit_bulk_request') {
              VALUES
              (:item_id, :requested_by, :company_id, :branch_id, :quantity, :purpose, :priority, :target_date,
               'Pending', :batch_reference, :request_type, :paper_item_name, :special_cut_size,
-              :width, :height, :unit, :marking, :care_of, 'For Receiving', SYSDATETIME(), SYSDATETIME());
-             SELECT CAST(SCOPE_IDENTITY() AS INT);"
+              :width, :height, :unit, :marking, :care_of, 'For Receiving', SYSDATETIME(), SYSDATETIME())"
+        );
+
+        $getLastReqStmt = $pdo->prepare(
+            "SELECT TOP (1) id FROM dbo.stock_requests WHERE batch_reference = :bref ORDER BY id DESC"
         );
 
         $shortageWarnings = [];
@@ -549,16 +555,16 @@ if (isset($_POST['action']) && $_POST['action'] === 'submit_bulk_request') {
         for ($i = 0, $n = count($quantities); $i < $n; $i++) {
             $r_type = strtoupper(trim((string)($req_types[$i] ?? 'STANDARD')));
             $qty    = (int)$quantities[$i];
-            $c_of   = trim((string)($_SESSION['name'] ?? 'Makati Hub User'));
+            $c_of   = trim((string)($_SESSION['name'] ?? $_SESSION['username'] ?? 'Makati Hub User'));
             $iid    = ($r_type === 'STANDARD') ? (int)($item_ids[$i] ?? 0) : 0;
             $label  = ($r_type === 'STANDARD')
                 ? ($itemNameLookup[$iid] ?? "Item #{$iid}")
                 : trim((string)($paper_names[$i] ?? 'Special Cut'));
 
             $stmt->execute([
-                ':item_id'          => ($r_type === 'STANDARD') ? $iid : null,
+                ':item_id'          => ($r_type === 'STANDARD' && $iid > 0) ? $iid : null,
                 ':requested_by'     => $requested_by,
-                ':company_id'       => $company_id,
+                ':company_id'       => $company_id > 0 ? $company_id : null,
                 ':branch_id'        => $makatiBranchId,
                 ':quantity'         => $qty,
                 ':purpose'          => $purpose,
@@ -574,7 +580,12 @@ if (isset($_POST['action']) && $_POST['action'] === 'submit_bulk_request') {
                 ':marking'          => $global_marking,
                 ':care_of'          => $c_of,
             ]);
-            $newReqId = (int)$stmt->fetchColumn();
+
+            $newReqId = (int)($pdo->lastInsertId() ?: 0);
+            if ($newReqId <= 0) {
+                $getLastReqStmt->execute([':bref' => $batch_ref]);
+                $newReqId = (int)($getLastReqStmt->fetchColumn() ?: 0);
+            }
             $success_count++;
 
             notifyOrderRequestStakeholders(
@@ -634,6 +645,7 @@ if (isset($_POST['action']) && $_POST['action'] === 'submit_bulk_request') {
             $pdo->rollBack();
         }
         error_log('Transaction error: ' . $e->getMessage());
+        $_SESSION['last_request_error'] = $e->getMessage();
         header('Location: ?tab=create&msg=error_request');
         exit;
     }
@@ -986,6 +998,12 @@ unset($_SESSION['flash_shortage_warnings']);
     <!-- ALERT MESSAGES -->
     <?php if ($msg === 'success_request'): ?>
         <div class="alert alert-success alert-dismissible fade show py-2 px-3 small mb-3 no-print">Request successfully logged and consolidated!<button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button></div>
+    <?php elseif ($msg === 'error_request'): ?>
+        <div class="alert alert-danger alert-dismissible fade show py-2 px-3 small mb-3 no-print">
+            <strong>Request Error:</strong> <?php echo htmlspecialchars((string)($_SESSION['last_request_error'] ?? 'Could not submit request.')); ?>
+            <?php unset($_SESSION['last_request_error']); ?>
+            <button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button>
+        </div>
     <?php elseif ($msg === 'company_added'): ?>
         <div class="alert alert-success alert-dismissible fade show py-2 px-3 small mb-3 no-print">Company / Customer added successfully!<button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button></div>
     <?php elseif ($msg === 'company_exists'): ?>
