@@ -1,4 +1,14 @@
-SELECT c.name AS column_name, t.name AS data_type, c.is_nullable
-FROM sys.columns c
-JOIN sys.types t ON c.user_type_id = t.user_type_id
-WHERE c.object_id = OBJECT_ID('dbo.stock_requests');
+SELECT TOP (10)
+    id,
+    batch_reference,
+    branch_id,
+    source_branch_id,
+    request_type,
+    production_status,
+    quantity,
+    status,
+    is_locked,
+    accepted_by_branch_name,
+    created_at
+FROM dbo.stock_requests
+ORDER BY id DESC;

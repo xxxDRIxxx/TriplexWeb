@@ -43,6 +43,8 @@ if (isset($_GET['action']) && $_GET['action'] === 'logout') {
 
 if (isset($_GET['msg']) && $_GET['msg'] === 'logged_out') {
     $success = 'You have been logged out.';
+} elseif (isset($_GET['msg']) && $_GET['msg'] === 'session_timeout') {
+    $error = 'Session expired after 30 seconds of inactivity in Bicutan branch. Please log in again.';
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -160,11 +162,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $_SESSION['branch_id'] = isset($userRow['branch_id']) && $userRow['branch_id'] !== null
                 ? (int)$userRow['branch_id']
                 : getBranchIdByName($pdo, $branchVal);
+            $_SESSION['bicutan_last_activity'] = time();
 
             logSecurityEvent(
                 $pdo,
                 'LOGIN_SUCCESS',
-                "User '{$username}' signed in via Bicutan portal.",
+                "User '{$username}' signed in via Bicutan portal (30s inactivity timeout active).",
                 (int)$userRow['id'],
                 (string)$userRow['username'],
                 $roleVal,
@@ -207,7 +210,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     <?php endif; ?>
 
     <div id="loginForm">
-        <p class="text-center text-muted small mb-3">Sign in to access Bicutan inventory &amp; queues</p>
+        <p class="text-center text-muted small mb-3">Sign in to access Bicutan inventory &amp; queues (30s timeout)</p>
         <form method="POST">
             <input type="hidden" name="form_type" value="login">
             <div class="mb-3">

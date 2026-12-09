@@ -35,8 +35,12 @@ try {
          </div>");
 }
 
-ensurePortalSchema($pdo);
-ensureNotificationSchema($pdo);
+if (function_exists('ensurePortalSchema')) {
+    ensurePortalSchema($pdo);
+}
+if (function_exists('ensureNotificationSchema')) {
+    ensureNotificationSchema($pdo);
+}
 
 $ddlStatements = [
     "IF OBJECT_ID('dbo.request_transactions', 'U') IS NULL
@@ -88,26 +92,32 @@ if ($markCount === 0) {
 }
 
 $columns_to_check = [
-    'company_id'        => 'INT NULL',
-    'branch_id'         => 'INT NULL',
-    'source_branch_id'  => 'INT NULL',
-    'parent_request_id' => 'INT NULL',
-    'is_auto_transfer'  => 'BIT NOT NULL DEFAULT 0',
-    'rejection_reason'  => 'NVARCHAR(500) NULL',
-    'batch_reference'   => 'NVARCHAR(50) NULL',
-    'target_date'       => 'DATE NULL',
-    'request_type'      => "NVARCHAR(50) NOT NULL DEFAULT 'STANDARD'",
-    'paper_item_name'   => 'NVARCHAR(255) NULL',
-    'special_cut_size'  => 'NVARCHAR(100) NULL',
-    'width'             => 'DECIMAL(10,2) NULL',
-    'height'            => 'DECIMAL(10,2) NULL',
-    'unit'              => 'NVARCHAR(50) NULL',
-    'marking'           => 'NVARCHAR(100) NULL',
-    'care_of'           => 'NVARCHAR(255) NULL',
-    'manifesting_code'  => 'NVARCHAR(100) NULL',
-    'received_at'       => 'DATETIME2 NULL',
-    'receiving_status'  => "NVARCHAR(50) NOT NULL DEFAULT 'For Receiving'",
-    'updated_at'        => 'DATETIME2 NOT NULL DEFAULT SYSDATETIME()',
+    'company_id'              => 'INT NULL',
+    'branch_id'               => 'INT NULL',
+    'source_branch_id'        => 'INT NULL',
+    'parent_request_id'       => 'INT NULL',
+    'is_auto_transfer'        => 'BIT NOT NULL DEFAULT 0',
+    'rejection_reason'        => 'NVARCHAR(500) NULL',
+    'production_status'       => 'NVARCHAR(60) NULL',
+    'is_locked'               => 'BIT NOT NULL DEFAULT 0',
+    'accepted_by_branch_id'   => 'INT NULL',
+    'accepted_by_branch_name' => 'NVARCHAR(120) NULL',
+    'accepted_by_role'        => 'NVARCHAR(80) NULL',
+    'accepted_at'             => 'DATETIME2 NULL',
+    'batch_reference'         => 'NVARCHAR(50) NULL',
+    'target_date'             => 'DATE NULL',
+    'request_type'            => "NVARCHAR(50) NOT NULL DEFAULT 'STANDARD'",
+    'paper_item_name'         => 'NVARCHAR(255) NULL',
+    'special_cut_size'        => 'NVARCHAR(100) NULL',
+    'width'                   => 'DECIMAL(10,2) NULL',
+    'height'                  => 'DECIMAL(10,2) NULL',
+    'unit'                    => 'NVARCHAR(50) NULL',
+    'marking'                 => 'NVARCHAR(100) NULL',
+    'care_of'                 => 'NVARCHAR(255) NULL',
+    'manifesting_code'        => 'NVARCHAR(100) NULL',
+    'received_at'             => 'DATETIME2 NULL',
+    'receiving_status'        => "NVARCHAR(50) NOT NULL DEFAULT 'For Receiving'",
+    'updated_at'              => 'DATETIME2 NOT NULL DEFAULT SYSDATETIME()',
 ];
 $checkColStmt = $pdo->prepare("SELECT COL_LENGTH('dbo.stock_requests', :col_name)");
 foreach ($columns_to_check as $column => $definition) {
@@ -117,8 +127,12 @@ foreach ($columns_to_check as $column => $definition) {
     }
 }
 
-$makatiBranchId    = getBranchIdByName($pdo, 'Makati');
-$canSeeAllBranches = canViewAllBranchesInventory();
+$makatiBranchId    = function_exists('getBranchIdByName') ? getBranchIdByName($pdo, 'Makati') : 1;
+$canSeeAllBranches = function_exists('canViewAllBranchesInventory') ? canViewAllBranchesInventory() : $isGlobalAdmin;
+$canAcceptStock    = function_exists('canAcceptOrRejectBranchStock')
+    ? canAcceptOrRejectBranchStock()
+    : (function_exists('canApproveOrRejectQueues') ? canApproveOrRejectQueues() : $isGlobalAdmin);
+$isAdminUser       = function_exists('isAdminOnlyRole') ? isAdminOnlyRole() : ($sessionRole === 'admin');
 $currentUserId     = isset($_SESSION['user_id']) ? (int)$_SESSION['user_id'] : null;
 
 $msg = isset($_GET['msg']) ? (string)$_GET['msg'] : '';
@@ -128,111 +142,236 @@ if ($tab === 'queries') {
 }
 $search_query = isset($_GET['q']) ? trim((string)$_GET['q']) : '';
 
-if ($search_query !== '') {
+if ($search_query !== '' && function_exists('logQueryActivity')) {
     logQueryActivity($pdo, 'Makati Inventory', ['q' => $search_query]);
 }
 
-// =========================================================
-// MARK NOTIFICATION AS SEEN (KEEP IN LIST, DO NOT HIGHLIGHT)
-// =========================================================
 if (isset($_POST['action']) && in_array($_POST['action'], ['mark_seen', 'dismiss_notification'], true)) {
     $notifId = (int)($_POST['notif_id'] ?? 0);
-    if ($notifId > 0) {
+    if ($notifId > 0 && function_exists('markNotificationSeen')) {
         markNotificationSeen($pdo, $notifId);
-        logSecurityEvent($pdo, 'MARK_SEEN_NOTIFICATION', "Marked notification #{$notifId} as seen in Makati");
+        if (function_exists('logSecurityEvent')) {
+            logSecurityEvent($pdo, 'MARK_SEEN_NOTIFICATION', "Marked notification #{$notifId} as seen in Makati");
+        }
     }
     header('Location: ?tab=' . urlencode($tab));
     exit;
 }
 
 if (isset($_POST['action']) && $_POST['action'] === 'mark_all_seen') {
-    markAllNotificationsSeen($pdo, (int)$makatiBranchId, $currentUserId);
-    logSecurityEvent($pdo, 'MARK_ALL_SEEN_NOTIFICATIONS', "Marked all notifications as seen in Makati");
+    if (function_exists('markAllNotificationsSeen')) {
+        markAllNotificationsSeen($pdo, (int)$makatiBranchId, $currentUserId);
+        if (function_exists('logSecurityEvent')) {
+            logSecurityEvent($pdo, 'MARK_ALL_SEEN_NOTIFICATIONS', "Marked all notifications as seen in Makati");
+        }
+    }
     header('Location: ?tab=' . urlencode($tab));
     exit;
 }
 
-// =========================================================
-// APPROVE / REJECT QUEUE REQUEST (INCLUDING AUTO_TRANSFER)
-// =========================================================
-if (isset($_POST['action']) && in_array($_POST['action'], ['approve_request', 'reject_request'], true)) {
-    if (!canApproveOrRejectQueues()) {
-        logSecurityEvent($pdo, 'UNAUTHORIZED_QUEUE_ACTION', "Blocked queue action by role '{$_SESSION['role']}'");
-        header('Location: ?tab=queues&msg=error_unauthorized');
-        exit;
+if (isset($_POST['action']) && $_POST['action'] === 'mark_ready_for_delivery') {
+    if (!hash_equals((string)$_SESSION['csrf_token'], (string)($_POST['csrf_token'] ?? ''))) {
+        die('Invalid CSRF token.');
+    }
+    $prodId = (int)($_POST['prod_req_id'] ?? 0);
+    if ($prodId > 0) {
+        $pStmt = $pdo->prepare("SELECT * FROM dbo.stock_requests WHERE id = :id");
+        $pStmt->execute([':id' => $prodId]);
+        $pRow = $pStmt->fetch(PDO::FETCH_ASSOC);
+
+        if ($pRow) {
+            $upd = $pdo->prepare(
+                "UPDATE dbo.stock_requests
+                 SET production_status = 'Ready for Delivery',
+                     status = 'Ready for Delivery',
+                     receiving_status = 'Ready for Delivery',
+                     updated_at = SYSDATETIME()
+                 WHERE id = :id"
+            );
+            $upd->execute([':id' => $prodId]);
+
+            if (!empty($pRow['source_branch_id']) && function_exists('createPortalNotification')) {
+                $itemLabel = (string)($pRow['paper_item_name'] ?? 'Production Item');
+                $qtyVal    = (int)($pRow['quantity'] ?? 0);
+                createPortalNotification(
+                    $pdo,
+                    (int)$pRow['source_branch_id'],
+                    'PRODUCTION_READY',
+                    "Production Done — Ready for Delivery",
+                    "Production for {$qtyVal} unit(s) of {$itemLabel} (#{$prodId}) in Bicutan is DONE and Ready for Delivery.",
+                    (int)$makatiBranchId,
+                    !empty($pRow['item_id']) ? (int)$pRow['item_id'] : null,
+                    $prodId,
+                    null,
+                    'PRODUCTION'
+                );
+            }
+            if (function_exists('logSecurityEvent')) {
+                logSecurityEvent($pdo, 'PRODUCTION_READY_FOR_DELIVERY', "Marked production request #{$prodId} as Done & Ready for Delivery");
+            }
+        }
+    }
+    header('Location: ?tab=production&msg=production_ready');
+    exit;
+}
+
+if (isset($_POST['action']) && $_POST['action'] === 'manual_request_other_branches') {
+    if (!hash_equals((string)$_SESSION['csrf_token'], (string)($_POST['csrf_token'] ?? ''))) {
+        die('Invalid CSRF token.');
+    }
+    $iid = (int)($_POST['item_id'] ?? 0);
+    $reqQty = max(1, (int)($_POST['request_qty'] ?? 1));
+    $actorName = (string)($_SESSION['name'] ?? $_SESSION['username'] ?? 'Makati User');
+
+    if (function_exists('requestStockFromOtherBranchesManual')) {
+        $res = requestStockFromOtherBranchesManual($pdo, (int)$makatiBranchId, $iid, $reqQty, $actorName);
+        $_SESSION['last_manual_request_msg'] = $res['message'];
+        if (function_exists('logSecurityEvent')) {
+            logSecurityEvent($pdo, 'MANUAL_STOCK_REQUEST', $res['message']);
+        }
+    }
+    header('Location: ?tab=inventory&msg=manual_stock_requested');
+    exit;
+}
+
+if (isset($_POST['action']) && in_array($_POST['action'], ['approve_request', 'reject_request', 'admin_unlock_request'], true)) {
+    if (!hash_equals((string)$_SESSION['csrf_token'], (string)($_POST['csrf_token'] ?? ''))) {
+        die('Invalid CSRF token.');
     }
 
     $reqId  = (int)($_POST['req_id'] ?? 0);
     $reason = trim((string)($_POST['rejection_reason'] ?? ''));
+
+    if ($_POST['action'] === 'admin_unlock_request') {
+        if (!$isAdminUser) {
+            header('Location: ?tab=queues&msg=error_admin_only');
+            exit;
+        }
+        $overrideBranchId = (int)($_POST['override_branch_id'] ?? $makatiBranchId);
+        $overrideBranchName = function_exists('getBranchNameById') ? getBranchNameById($pdo, $overrideBranchId) : 'Branch';
+        $upd = $pdo->prepare(
+            "UPDATE dbo.stock_requests
+             SET is_locked = 0,
+                 status = 'Pending',
+                 branch_id = :bid,
+                 accepted_by_branch_id = NULL,
+                 accepted_by_branch_name = NULL,
+                 accepted_by_role = NULL,
+                 accepted_at = NULL,
+                 updated_at = SYSDATETIME()
+             WHERE id = :id"
+        );
+        $upd->execute([':bid' => $overrideBranchId, ':id' => $reqId]);
+        if (function_exists('logSecurityEvent')) {
+            logSecurityEvent($pdo, 'ADMIN_UNLOCK_REQUEST', "Admin unlocked request #{$reqId} and assigned to {$overrideBranchName}");
+        }
+        header('Location: ?tab=queues&msg=request_unlocked');
+        exit;
+    }
+
+    if (!$canAcceptStock) {
+        if (function_exists('logSecurityEvent')) {
+            logSecurityEvent($pdo, 'UNAUTHORIZED_QUEUE_ACTION', "Blocked queue action by role '{$_SESSION['role']}'");
+        }
+        header('Location: ?tab=queues&msg=error_unauthorized');
+        exit;
+    }
 
     if ($_POST['action'] === 'reject_request' && $reason === '') {
         header('Location: ?tab=queues&msg=missing_reject_reason');
         exit;
     }
 
-    $reqStmt = $pdo->prepare("SELECT * FROM dbo.stock_requests WHERE id = :id AND status = 'Pending'");
+    $reqStmt = $pdo->prepare("SELECT * FROM dbo.stock_requests WHERE id = :id");
     $reqStmt->execute([':id' => $reqId]);
     $reqRow = $reqStmt->fetch(PDO::FETCH_ASSOC);
 
     if ($reqRow) {
+        $isLocked = (int)($reqRow['is_locked'] ?? 0) === 1;
+        $acceptedByBid = (int)($reqRow['accepted_by_branch_id'] ?? 0);
+
+        if ($isLocked && $acceptedByBid > 0 && $acceptedByBid !== (int)$makatiBranchId && !$isAdminUser) {
+            header('Location: ?tab=queues&msg=error_locked_to_branch');
+            exit;
+        }
+
         $pdo->beginTransaction();
         try {
-            $isAutoTransfer = ((int)($reqRow['is_auto_transfer'] ?? 0) === 1) || (($reqRow['request_type'] ?? '') === 'AUTO_TRANSFER');
-            $newStatus      = ($_POST['action'] === 'approve_request') ? 'Approved' : 'Rejected';
+            $isTransfer = in_array((string)($reqRow['request_type'] ?? ''), ['AUTO_TRANSFER', 'MANUAL_TRANSFER'], true)
+                || ((int)($reqRow['is_auto_transfer'] ?? 0) === 1);
+            $newStatus = ($_POST['action'] === 'approve_request') ? 'Approved' : 'Rejected';
+            $actorRole = (string)($_SESSION['role'] ?? $_SESSION['role_name'] ?? 'Operations');
+            $acceptingBranchName = function_exists('getBranchNameById') ? getBranchNameById($pdo, (int)$makatiBranchId) : 'Makati';
 
-            $upd = $pdo->prepare(
-                "UPDATE dbo.stock_requests
-                 SET status = :st,
-                     rejection_reason = :reason,
-                     updated_at = SYSDATETIME()
-                 WHERE id = :id"
-            );
-            $upd->execute([
-                ':st'     => $newStatus,
-                ':reason' => $newStatus === 'Rejected' ? substr($reason, 0, 495) : null,
-                ':id'     => $reqId,
-            ]);
-
-            if ($isAutoTransfer && !empty($reqRow['source_branch_id'])) {
-                $donorBranchId = (int)$reqRow['branch_id'];
-                $reqBranchId   = (int)$reqRow['source_branch_id'];
-                $donorItemId   = (int)$reqRow['item_id'];
-                $transferQty   = (int)$reqRow['quantity'];
-                $itemLabel     = (string)($reqRow['paper_item_name'] ?? 'Requested Item');
-
-                if ($newStatus === 'Approved' && $donorItemId > 0) {
-                    $deduct = $pdo->prepare(
-                        "UPDATE dbo.items
-                         SET quantity = CASE WHEN quantity >= :q1 THEN quantity - :q2 ELSE 0 END,
-                             updated_at = SYSDATETIME()
-                         WHERE id = :id"
-                    );
-                    $deduct->execute([':q1' => $transferQty, ':q2' => $transferQty, ':id' => $donorItemId]);
-                    checkAndNotifyLowStock($pdo, $donorItemId);
-                }
-
-                $respTitle = "Auto-Transfer Request {$newStatus}";
-                $respMsg   = $newStatus === 'Approved'
-                    ? "Your automatic cross-branch request (#{$reqId}) for {$transferQty} unit(s) of {$itemLabel} was APPROVED."
-                    : "Your automatic cross-branch request (#{$reqId}) for {$transferQty} unit(s) of {$itemLabel} was REJECTED. Reason: {$reason}";
-
-                $notif = $pdo->prepare(
-                    "INSERT INTO dbo.branch_notifications
-                     (target_branch_id, source_branch_id, item_id, related_request_id, notif_type, title, message, is_seen, is_read)
-                     VALUES (:tbid, :sbid, :iid, :rid, 'TRANSFER_RESPONSE', :title, :msg, 0, 0)"
+            if ($newStatus === 'Approved') {
+                $upd = $pdo->prepare(
+                    "UPDATE dbo.stock_requests
+                     SET status = 'Approved',
+                         is_locked = 1,
+                         accepted_by_branch_id = :abid,
+                         accepted_by_branch_name = :abname,
+                         accepted_by_role = :arole,
+                         accepted_at = SYSDATETIME(),
+                         rejection_reason = NULL,
+                         updated_at = SYSDATETIME()
+                     WHERE id = :id"
                 );
-                $notif->execute([
-                    ':tbid'  => $reqBranchId,
-                    ':sbid'  => $donorBranchId,
-                    ':iid'   => $donorItemId ?: null,
-                    ':rid'   => $reqId,
-                    ':title' => $respTitle,
-                    ':msg'   => $respMsg,
+                $upd->execute([
+                    ':abid'   => $makatiBranchId,
+                    ':abname' => $acceptingBranchName,
+                    ':arole'  => $actorRole,
+                    ':id'     => $reqId,
+                ]);
+            } else {
+                $upd = $pdo->prepare(
+                    "UPDATE dbo.stock_requests
+                     SET status = 'Rejected',
+                         rejection_reason = :reason,
+                         updated_at = SYSDATETIME()
+                     WHERE id = :id"
+                );
+                $upd->execute([
+                    ':reason' => substr($reason, 0, 495),
+                    ':id'     => $reqId,
                 ]);
             }
 
+            $targetItemId = (int)($reqRow['item_id'] ?? 0);
+            $reqQty       = max(0, (int)($reqRow['quantity'] ?? 0));
+
+            if ($newStatus === 'Approved' && $targetItemId > 0 && $reqQty > 0 && function_exists('deductItemStockSafely')) {
+                deductItemStockSafely($pdo, $targetItemId, $reqQty);
+            }
+
+            if ($isTransfer && !empty($reqRow['source_branch_id']) && function_exists('createPortalNotification')) {
+                $reqBranchId = (int)$reqRow['source_branch_id'];
+                $itemLabel   = (string)($reqRow['paper_item_name'] ?? 'Requested Item');
+
+                $respTitle = ($newStatus === 'Approved')
+                    ? "Accepted by {$acceptingBranchName} (Locked)"
+                    : "Stock Request {$newStatus} by {$acceptingBranchName}";
+                $respMsg   = ($newStatus === 'Approved')
+                    ? "Request (#{$reqId}) for {$reqQty} unit(s) of {$itemLabel} was ACCEPTED by {$acceptingBranchName} and locked to that branch."
+                    : "Request (#{$reqId}) for {$reqQty} unit(s) of {$itemLabel} was REJECTED by {$acceptingBranchName}. Reason: {$reason}";
+
+                createPortalNotification(
+                    $pdo,
+                    $reqBranchId,
+                    'TRANSFER_RESPONSE',
+                    $respTitle,
+                    $respMsg,
+                    (int)$makatiBranchId,
+                    $targetItemId > 0 ? $targetItemId : null,
+                    $reqId,
+                    null,
+                    'OTHER_BRANCH_STOCK'
+                );
+            }
+
             $pdo->commit();
-            logSecurityEvent($pdo, strtoupper($_POST['action']), "Request #{$reqId} set to {$newStatus}");
+            if (function_exists('logSecurityEvent')) {
+                logSecurityEvent($pdo, strtoupper($_POST['action']), "Makati processed request #{$reqId} -> {$newStatus}");
+            }
         } catch (Throwable $e) {
             if ($pdo->inTransaction()) {
                 $pdo->rollBack();
@@ -245,35 +384,34 @@ if (isset($_POST['action']) && in_array($_POST['action'], ['approve_request', 'r
     exit;
 }
 
-// =========================================================
-// STOCK ADJUSTMENT (WITH LOW-STOCK NOTIFICATION CHECK)
-// =========================================================
 if (isset($_POST['action']) && $_POST['action'] === 'adjust_item_qty') {
     $itemId = (int)($_POST['item_id'] ?? 0);
     $newQty = max(0, (int)($_POST['quantity'] ?? 0));
     if ($itemId > 0) {
         $stmt = $pdo->prepare('UPDATE dbo.items SET quantity = :qty, updated_at = SYSDATETIME() WHERE id = :id');
         $stmt->execute([':qty' => $newQty, ':id' => $itemId]);
-        checkAndNotifyLowStock($pdo, $itemId);
-        logSecurityEvent($pdo, 'ADJUST_STOCK', "Adjusted item #{$itemId} stock to {$newQty} in Makati");
+        if (function_exists('checkAndNotifyLowStock')) {
+            checkAndNotifyLowStock($pdo, $itemId);
+        }
+        if (function_exists('logSecurityEvent')) {
+            logSecurityEvent($pdo, 'ADJUST_STOCK', "Adjusted item #{$itemId} stock to {$newQty} in Makati");
+        }
     }
     header('Location: ?tab=inventory&msg=stock_updated');
     exit;
 }
 
-// Handle Single Add & Excel/CSV Import (Companies/Customers & Inventory Items)
-$catalogResult = handleCatalogPostAction($pdo, 'Makati');
+$catalogResult = function_exists('handleCatalogPostAction') ? handleCatalogPostAction($pdo, 'Makati') : null;
 if ($catalogResult !== null) {
-    $redirectTab = in_array((string)($_POST['catalog_action'] ?? ''), ['add_single_item', 'import_items_excel', 'add_inventory_item', 'import_inventory_file'], true)
-        ? 'inventory'
-        : 'companies';
+    $catAct = strtolower(trim((string)($_POST['catalog_action'] ?? '')));
+    $isItemCat = in_array($catAct, ['add_single_item', 'import_items_excel', 'add_inventory_item', 'import_inventory_file'], true)
+        || !empty($_FILES['inventory_import_file']['tmp_name'])
+        || !empty($_FILES['item_excel']['tmp_name']);
+    $redirectTab = $isItemCat ? 'inventory' : 'companies';
     header("Location: ?tab={$redirectTab}&msg=" . urlencode($catalogResult));
     exit;
 }
 
-// =========================================================
-// CSV BACKUP GENERATOR
-// =========================================================
 if (isset($_GET['action']) && $_GET['action'] === 'export_csv') {
     $filename = 'makati_transactions_backup_' . date('Y-m-d') . '.csv';
     header('Content-Type: text/csv; charset=utf-8');
@@ -282,8 +420,9 @@ if (isset($_GET['action']) && $_GET['action'] === 'export_csv') {
     $output = fopen('php://output', 'w');
     fputcsv($output, [
         'Transaction / Request Number', 'Company', 'Item ID / SKU', 'Item Name', 'Quantity',
-        'Transaction Status', 'Date Created', 'Date Received', 'Requested By',
-        'Manifest ID', 'Priority', 'Request Type', 'Marking', 'Care Of', 'Special Cut Details', 'Rejection Reason',
+        'Transaction Status', 'Production Status', 'Accepted By Branch', 'Locked',
+        'Date Created', 'Date Received', 'Requested By', 'Manifest ID', 'Priority',
+        'Request Type', 'Marking', 'Care Of', 'Special Cut Details', 'Rejection Reason',
     ]);
 
     $stmt = $pdo->query(
@@ -306,6 +445,9 @@ if (isset($_GET['action']) && $_GET['action'] === 'export_csv') {
             $row['resolved_item_name'] ?? 'N/A',
             $row['quantity'] ?? 0,
             $row['status'] ?? '',
+            $row['production_status'] ?? '',
+            $row['accepted_by_branch_name'] ?? '',
+            !empty($row['is_locked']) ? 'YES' : 'NO',
             $row['created_at'] ?? '',
             $row['received_at'] ?? '',
             $row['requested_by'] ?? '',
@@ -319,13 +461,12 @@ if (isset($_GET['action']) && $_GET['action'] === 'export_csv') {
         ]);
     }
     fclose($output);
-    logSecurityEvent($pdo, 'EXPORT_CSV', 'Exported Makati transactions CSV backup.');
+    if (function_exists('logSecurityEvent')) {
+        logSecurityEvent($pdo, 'EXPORT_CSV', 'Exported Makati transactions CSV backup.');
+    }
     exit;
 }
 
-// =========================================================
-// CRUD LOGIC FOR MARKINGS, SALESPERSONS, AND SHIPMENTS
-// =========================================================
 if (isset($_POST['action']) && $_POST['action'] === 'confirm_receiving') {
     $req_id = (int)($_POST['req_id'] ?? 0);
     $manifesting_code = trim((string)($_POST['manifesting_code'] ?? ''));
@@ -338,10 +479,12 @@ if (isset($_POST['action']) && $_POST['action'] === 'confirm_receiving') {
                  updated_at = SYSDATETIME(),
                  receiving_status = 'Manifested',
                  status = 'Completed'
-             WHERE id = :id AND status IN ('Approved', 'Shipped', 'Shipping Already Accepted')"
+             WHERE id = :id AND status IN ('Approved', 'Shipped', 'Shipping Already Accepted', 'Ready for Delivery')"
         );
         $stmt->execute([':code' => $manifesting_code, ':id' => $req_id]);
-        logSecurityEvent($pdo, 'CONFIRM_RECEIVING', "Received request #{$req_id} with Manifest ID '{$manifesting_code}'");
+        if (function_exists('logSecurityEvent')) {
+            logSecurityEvent($pdo, 'CONFIRM_RECEIVING', "Received request #{$req_id} with Manifest ID '{$manifesting_code}'");
+        }
         header('Location: ?tab=tracking&msg=shipping_accepted');
         exit;
     }
@@ -354,7 +497,9 @@ if (isset($_POST['action']) && $_POST['action'] === 'add_marking') {
     if ($m_name !== '') {
         $stmt = $pdo->prepare('IF NOT EXISTS (SELECT 1 FROM dbo.markings WHERE name = :name) INSERT INTO dbo.markings (name) VALUES (:name)');
         $stmt->execute([':name' => $m_name]);
-        logSecurityEvent($pdo, 'ADD_MARKING', "Added marking '{$m_name}'");
+        if (function_exists('logSecurityEvent')) {
+            logSecurityEvent($pdo, 'ADD_MARKING', "Added marking '{$m_name}'");
+        }
     }
     header('Location: ?tab=markings&msg=marking_added');
     exit;
@@ -366,7 +511,9 @@ if (isset($_POST['action']) && $_POST['action'] === 'edit_marking') {
     if ($m_id > 0 && $m_name !== '') {
         $stmt = $pdo->prepare('UPDATE dbo.markings SET name = :name WHERE id = :id');
         $stmt->execute([':name' => $m_name, ':id' => $m_id]);
-        logSecurityEvent($pdo, 'EDIT_MARKING', "Updated marking #{$m_id} to '{$m_name}'");
+        if (function_exists('logSecurityEvent')) {
+            logSecurityEvent($pdo, 'EDIT_MARKING', "Updated marking #{$m_id} to '{$m_name}'");
+        }
     }
     header('Location: ?tab=markings&msg=marking_updated');
     exit;
@@ -376,7 +523,9 @@ if (isset($_GET['action']) && $_GET['action'] === 'delete_marking') {
     $m_id = (int)($_GET['id'] ?? 0);
     $stmt = $pdo->prepare('DELETE FROM dbo.markings WHERE id = :id');
     $stmt->execute([':id' => $m_id]);
-    logSecurityEvent($pdo, 'DELETE_MARKING', "Deleted marking #{$m_id}");
+    if (function_exists('logSecurityEvent')) {
+        logSecurityEvent($pdo, 'DELETE_MARKING', "Deleted marking #{$m_id}");
+    }
     header('Location: ?tab=markings&msg=marking_deleted');
     exit;
 }
@@ -386,7 +535,9 @@ if (isset($_POST['action']) && $_POST['action'] === 'add_salesperson') {
     if ($s_name !== '') {
         $stmt = $pdo->prepare('IF NOT EXISTS (SELECT 1 FROM dbo.salespersons WHERE name = :name) INSERT INTO dbo.salespersons (name) VALUES (:name)');
         $stmt->execute([':name' => $s_name]);
-        logSecurityEvent($pdo, 'ADD_SALESPERSON', "Added salesperson '{$s_name}'");
+        if (function_exists('logSecurityEvent')) {
+            logSecurityEvent($pdo, 'ADD_SALESPERSON', "Added salesperson '{$s_name}'");
+        }
     }
     header('Location: ?tab=markings&msg=salesperson_added');
     exit;
@@ -398,7 +549,9 @@ if (isset($_POST['action']) && $_POST['action'] === 'edit_salesperson') {
     if ($s_id > 0 && $s_name !== '') {
         $stmt = $pdo->prepare('UPDATE dbo.salespersons SET name = :name WHERE id = :id');
         $stmt->execute([':name' => $s_name, ':id' => $s_id]);
-        logSecurityEvent($pdo, 'EDIT_SALESPERSON', "Updated salesperson #{$s_id} to '{$s_name}'");
+        if (function_exists('logSecurityEvent')) {
+            logSecurityEvent($pdo, 'EDIT_SALESPERSON', "Updated salesperson #{$s_id} to '{$s_name}'");
+        }
     }
     header('Location: ?tab=markings&msg=salesperson_updated');
     exit;
@@ -408,7 +561,9 @@ if (isset($_GET['action']) && $_GET['action'] === 'delete_salesperson') {
     $s_id = (int)($_GET['id'] ?? 0);
     $stmt = $pdo->prepare('DELETE FROM dbo.salespersons WHERE id = :id');
     $stmt->execute([':id' => $s_id]);
-    logSecurityEvent($pdo, 'DELETE_SALESPERSON', "Deleted salesperson #{$s_id}");
+    if (function_exists('logSecurityEvent')) {
+        logSecurityEvent($pdo, 'DELETE_SALESPERSON', "Deleted salesperson #{$s_id}");
+    }
     header('Location: ?tab=markings&msg=salesperson_deleted');
     exit;
 }
@@ -416,23 +571,18 @@ if (isset($_GET['action']) && $_GET['action'] === 'delete_salesperson') {
 $companies_list   = $pdo->query('SELECT * FROM dbo.companies ORDER BY company_name ASC')->fetchAll();
 $markings_list    = $pdo->query('SELECT * FROM dbo.markings ORDER BY name ASC')->fetchAll();
 $salesperson_list = $pdo->query('SELECT * FROM dbo.salespersons ORDER BY name ASC')->fetchAll();
+$allBranchesList  = $pdo->query('SELECT id, name FROM dbo.branches ORDER BY name ASC')->fetchAll();
 
-if ($canSeeAllBranches) {
-    $items = $pdo->query('SELECT i.*, b.name AS branch_name FROM dbo.items i LEFT JOIN dbo.branches b ON i.branch_id = b.id ORDER BY i.item_name ASC')->fetchAll();
-} else {
-    $itemDropStmt = $pdo->prepare('SELECT i.*, b.name AS branch_name FROM dbo.items i LEFT JOIN dbo.branches b ON i.branch_id = b.id WHERE i.branch_id = :bid ORDER BY i.item_name ASC');
-    $itemDropStmt->execute([':bid' => $makatiBranchId]);
-    $items = $itemDropStmt->fetchAll();
-}
+// Order form items: Makati's own branch inventory
+$ownOrderStmt = $pdo->prepare('SELECT i.*, b.name AS branch_name FROM dbo.items i LEFT JOIN dbo.branches b ON i.branch_id = b.id WHERE i.branch_id = :bid ORDER BY i.item_name ASC');
+$ownOrderStmt->execute([':bid' => $makatiBranchId]);
+$items = $ownOrderStmt->fetchAll();
 
 $itemNameLookup = [];
 foreach ($items as $itRow) {
     $itemNameLookup[(int)$itRow['id']] = (string)$itRow['item_name'];
 }
 
-// =========================================================
-// BULK REQUEST SUBMISSION + STAKEHOLDER NOTIFICATIONS + SOURCING RULES
-// =========================================================
 if (isset($_POST['action']) && $_POST['action'] === 'submit_bulk_request') {
     if (!hash_equals((string)$_SESSION['csrf_token'], (string)($_POST['csrf_token'] ?? ''))) {
         die('Invalid CSRF token.');
@@ -586,20 +736,27 @@ if (isset($_POST['action']) && $_POST['action'] === 'submit_bulk_request') {
                 $getLastReqStmt->execute([':bref' => $batch_ref]);
                 $newReqId = (int)($getLastReqStmt->fetchColumn() ?: 0);
             }
+
+            if ($r_type === 'STANDARD' && $iid > 0 && function_exists('deductItemStockSafely')) {
+                deductItemStockSafely($pdo, $iid, $qty);
+            }
+
             $success_count++;
 
-            notifyOrderRequestStakeholders(
-                $pdo,
-                (int)$makatiBranchId,
-                'Makati',
-                $label,
-                $qty,
-                $newReqId,
-                $batch_ref,
-                $iid > 0 ? $iid : null
-            );
+            if (function_exists('notifyOrderRequestStakeholders')) {
+                notifyOrderRequestStakeholders(
+                    $pdo,
+                    (int)$makatiBranchId,
+                    'Makati',
+                    $label,
+                    $qty,
+                    $newReqId,
+                    $batch_ref,
+                    $iid > 0 ? $iid : null
+                );
+            }
 
-            if ($r_type === 'STANDARD' && $iid > 0) {
+            if ($r_type === 'STANDARD' && $iid > 0 && function_exists('processShortfallAndAutoTransfer')) {
                 $shortInfo = processShortfallAndAutoTransfer(
                     $pdo,
                     (int)$makatiBranchId,
@@ -614,14 +771,14 @@ if (isset($_POST['action']) && $_POST['action'] === 'submit_bulk_request') {
                     $c_of
                 );
 
-                if ($shortInfo['is_short']) {
-                    $policyText = (($shortInfo['policy'] ?? '') === 'bicutan_only')
-                        ? 'Bookpaper/Carbonless rule: Bicutan branch only.'
-                        : 'Copypaper/General rule: any other branch.';
-                    if (!empty($shortInfo['donor_branches'])) {
-                        $shortageWarnings[] = "{$label}: Makati stock is {$shortInfo['local_qty']} (short by {$shortInfo['shortfall']}). Order proceeded, and replenishment requests were sent to " . implode(', ', $shortInfo['donor_branches']) . ". ({$policyText})";
+                if (!empty($shortInfo['is_short'])) {
+                    $prodQty = (int)($shortInfo['production_qty'] ?? 0);
+                    if (($shortInfo['policy'] ?? '') === 'bicutan_production') {
+                        $shortageWarnings[] = "{$label}: Makati stock was {$shortInfo['local_qty']} (short by {$shortInfo['shortfall']}). Order proceeded; remaining {$prodQty} unit(s) tagged For Production in Bicutan.";
+                    } elseif (!empty($shortInfo['donor_branches'])) {
+                        $shortageWarnings[] = "{$label}: Makati stock was {$shortInfo['local_qty']} (short by {$shortInfo['shortfall']}). Order proceeded, and stock requests were sent to " . implode(', ', $shortInfo['donor_branches']) . ".";
                     } else {
-                        $shortageWarnings[] = "{$label}: Makati stock is {$shortInfo['local_qty']} (short by {$shortInfo['shortfall']}). Order proceeded, but no eligible branch currently has extra stock above safety threshold. ({$policyText})";
+                        $shortageWarnings[] = "{$label}: Makati stock was {$shortInfo['local_qty']} (short by {$shortInfo['shortfall']}). Order proceeded, but no other branch currently has surplus stock above safety threshold.";
                     }
                 }
             }
@@ -632,7 +789,9 @@ if (isset($_POST['action']) && $_POST['action'] === 'submit_bulk_request') {
             if (!empty($shortageWarnings)) {
                 $_SESSION['flash_shortage_warnings'] = $shortageWarnings;
             }
-            logSecurityEvent($pdo, 'CREATE_REQUEST', "Submitted request batch {$batch_ref} ({$success_count} item(s))");
+            if (function_exists('logSecurityEvent')) {
+                logSecurityEvent($pdo, 'CREATE_REQUEST', "Submitted request batch {$batch_ref} ({$success_count} item(s))");
+            }
             header('Location: ?tab=create&msg=success_request');
             exit;
         }
@@ -651,9 +810,6 @@ if (isset($_POST['action']) && $_POST['action'] === 'submit_bulk_request') {
     }
 }
 
-// =========================================================
-// INVENTORY TAB DATA
-// =========================================================
 $limit = 15;
 $page_inventory = isset($_GET['p_inv']) ? max(1, (int)$_GET['p_inv']) : 1;
 $offset_inventory = ($page_inventory - 1) * $limit;
@@ -697,9 +853,6 @@ $invStmt->bindValue(':limit', $limit, PDO::PARAM_INT);
 $invStmt->execute();
 $branch_inventory = $invStmt->fetchAll();
 
-// =========================================================
-// COMPANIES TAB DATA
-// =========================================================
 $compSearch = trim((string)($_GET['c_search'] ?? ''));
 $compPage   = max(1, (int)($_GET['p_comp'] ?? 1));
 $compLimit  = 15;
@@ -734,29 +887,51 @@ $compStmt->bindValue(':limit', $compLimit, PDO::PARAM_INT);
 $compStmt->execute();
 $paged_companies = $compStmt->fetchAll();
 
-// =========================================================
-// QUEUES TAB DATA
-// =========================================================
 $queues_data = [];
 if ($tab === 'queues') {
-    $qStmt = $pdo->prepare(
-        "SELECT r.*, c.company_name, sb.name AS source_branch_name,
-                COALESCE(i.item_name, r.paper_item_name, 'Special Cut') AS item_name,
-                COALESCE(i.sku, 'SPECIAL') AS sku
+    $makatiIdSafe = ($makatiBranchId > 0) ? (int)$makatiBranchId : 1;
+    $sqlQueues = "SELECT r.*, c.company_name, sb.name AS source_branch_name, b.name AS target_branch_name,
+                         COALESCE(i.item_name, r.paper_item_name, 'Special Cut') AS item_name,
+                         COALESCE(i.sku, 'SPECIAL') AS sku
+                  FROM dbo.stock_requests r
+                  LEFT JOIN dbo.companies c ON r.company_id = c.id
+                  LEFT JOIN dbo.branches sb ON r.source_branch_id = sb.id
+                  LEFT JOIN dbo.branches b  ON r.branch_id = b.id
+                  LEFT JOIN dbo.items i     ON r.item_id = i.id
+                  WHERE COALESCE(r.request_type, 'STANDARD') <> 'FOR_PRODUCTION'
+                    AND (r.status = 'Pending' OR (r.is_locked = 1 AND r.accepted_by_branch_id = :abid))";
+
+    if (!$isGlobalAdmin && !$canSeeAllBranches) {
+        $sqlQueues .= " AND (r.branch_id = :bid OR r.source_branch_id = :sbid OR r.branch_id IS NULL)";
+    }
+    $sqlQueues .= " ORDER BY r.id DESC";
+
+    $qStmt = $pdo->prepare($sqlQueues);
+    $paramsQueues = [':abid' => $makatiIdSafe];
+    if (!$isGlobalAdmin && !$canSeeAllBranches) {
+        $paramsQueues[':bid']  = $makatiIdSafe;
+        $paramsQueues[':sbid'] = $makatiIdSafe;
+    }
+    $qStmt->execute($paramsQueues);
+    $queues_data = $qStmt->fetchAll(PDO::FETCH_ASSOC);
+}
+
+$production_data = [];
+if ($tab === 'production') {
+    $production_data = $pdo->query(
+        "SELECT r.*, c.company_name, sb.name AS source_branch_name, b.name AS prod_branch_name,
+                COALESCE(i.item_name, r.paper_item_name, 'Paper Item') AS item_name,
+                COALESCE(i.sku, 'PROD') AS sku
          FROM dbo.stock_requests r
          LEFT JOIN dbo.companies c ON r.company_id = c.id
          LEFT JOIN dbo.branches sb ON r.source_branch_id = sb.id
+         LEFT JOIN dbo.branches b ON r.branch_id = b.id
          LEFT JOIN dbo.items i ON r.item_id = i.id
-         WHERE r.status = 'Pending' AND (r.branch_id = :bid OR r.branch_id IS NULL)
-         ORDER BY CASE r.priority WHEN 'Rush' THEN 1 WHEN '2-3 Days' THEN 2 WHEN 'Willing to Wait' THEN 3 ELSE 4 END ASC, r.created_at ASC"
-    );
-    $qStmt->execute([':bid' => $makatiBranchId]);
-    $queues_data = $qStmt->fetchAll();
+         WHERE r.request_type = 'FOR_PRODUCTION' OR r.production_status IN ('For Production', 'Ready for Delivery')
+         ORDER BY r.created_at DESC"
+    )->fetchAll();
 }
 
-// =========================================================
-// COMBINED REQUEST HISTORY & COMPANY QUERIES TAB DATA
-// =========================================================
 $q_company = (string)($_GET['q_company'] ?? ($_GET['view_company'] ?? ''));
 $q_start   = (string)($_GET['q_start'] ?? '');
 $q_end     = (string)($_GET['q_end'] ?? '');
@@ -771,13 +946,15 @@ $query_results = [];
 $total_queries_pages = 1;
 
 if ($tab === 'history') {
-    logQueryActivity($pdo, 'Makati History & Queries', [
-        'company' => $q_company,
-        'start'   => $q_start,
-        'end'     => $q_end,
-        'status'  => $q_status,
-        'search'  => $q_search,
-    ]);
+    if (function_exists('logQueryActivity')) {
+        logQueryActivity($pdo, 'Makati History & Queries', [
+            'company' => $q_company,
+            'start'   => $q_start,
+            'end'     => $q_end,
+            'status'  => $q_status,
+            'search'  => $q_search,
+        ]);
+    }
 
     $hcSql = 'SELECT c.id, c.company_name,
                      COUNT(r.id) AS total_requests,
@@ -854,10 +1031,11 @@ if ($tab === 'history') {
     $query_results = $stmt->fetchAll();
 }
 
-// Keep all notifications in list (seen items remain visible and un-highlighted)
-$branchNotifications = getBranchNotifications($pdo, (int)$makatiBranchId, $currentUserId);
-$unseenNotifCount    = countUnseenNotifications($branchNotifications);
-$flashWarnings       = $_SESSION['flash_shortage_warnings'] ?? [];
+$branchNotifications     = function_exists('getBranchNotifications') ? getBranchNotifications($pdo, (int)$makatiBranchId, $currentUserId) : [];
+$productionNotifications = function_exists('getBranchNotifications') ? getBranchNotifications($pdo, (int)$makatiBranchId, $currentUserId, 'PRODUCTION') : [];
+$otherBranchStockNotifs  = function_exists('getBranchNotifications') ? getBranchNotifications($pdo, (int)$makatiBranchId, $currentUserId, 'OTHER_BRANCH_STOCK') : [];
+$unseenNotifCount        = function_exists('countUnseenNotifications') ? countUnseenNotifications($branchNotifications) : 0;
+$flashWarnings           = $_SESSION['flash_shortage_warnings'] ?? [];
 unset($_SESSION['flash_shortage_warnings']);
 ?>
 <!DOCTYPE html>
@@ -906,6 +1084,7 @@ unset($_SESSION['flash_shortage_warnings']);
     <ul class="sidebar-menu">
         <li class="<?php echo $tab === 'create' ? 'active' : ''; ?>"><a href="?tab=create"><i class="fa-solid fa-cart-plus"></i> Create Request</a></li>
         <li class="<?php echo $tab === 'queues' ? 'active' : ''; ?>"><a href="?tab=queues"><i class="fa-solid fa-hourglass-half"></i> Queues</a></li>
+        <li class="<?php echo $tab === 'production' ? 'active' : ''; ?>"><a href="?tab=production"><i class="fa-solid fa-industry"></i> For Production</a></li>
         <li class="<?php echo $tab === 'inventory' ? 'active' : ''; ?>"><a href="?tab=inventory"><i class="fa-solid fa-warehouse"></i> Inventory</a></li>
         <li class="<?php echo $tab === 'companies' ? 'active' : ''; ?>"><a href="?tab=companies"><i class="fa-solid fa-building"></i> Companies &amp; Customers</a></li>
         <li class="<?php echo $tab === 'tracking' ? 'active' : ''; ?>"><a href="?tab=tracking"><i class="fa-solid fa-truck-fast"></i> Tracking &amp; Receiving</a></li>
@@ -931,7 +1110,6 @@ unset($_SESSION['flash_shortage_warnings']);
 
 <div class="main-content">
 
-    <!-- SINGLE BACK TO DASHBOARD BUTTON + TOP-RIGHT NOTIFICATION BELL -->
     <div class="d-flex justify-content-between align-items-center mb-3 pb-2 border-bottom no-print">
         <a href="../index.php" class="btn btn-outline-secondary btn-sm">
             <i class="fa-solid fa-arrow-left me-1"></i> Back to Dashboard
@@ -944,49 +1122,83 @@ unset($_SESSION['flash_shortage_warnings']);
                     <span class="badge bg-danger ms-1"><?php echo $unseenNotifCount; ?></span>
                 <?php endif; ?>
             </button>
-            <ul class="dropdown-menu dropdown-menu-end shadow p-2" aria-labelledby="makatiNotifBtn" style="width:390px;max-height:440px;overflow-y:auto;">
+            <ul class="dropdown-menu dropdown-menu-end shadow p-2" aria-labelledby="makatiNotifBtn" style="width:430px;max-height:500px;overflow-y:auto;">
                 <li class="d-flex justify-content-between align-items-center px-2 py-1 bg-light border-bottom fw-bold small mb-2">
                     <span>Makati Notifications (<?php echo count($branchNotifications); ?>)</span>
                     <?php if ($unseenNotifCount > 0): ?>
                         <form method="POST" class="m-0">
+                            <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
                             <input type="hidden" name="action" value="mark_all_seen">
                             <button type="submit" class="btn btn-link btn-sm p-0 text-decoration-none">Mark all seen</button>
                         </form>
                     <?php endif; ?>
                 </li>
-                <?php if (empty($branchNotifications)): ?>
-                    <li class="px-3 py-3 text-center text-muted small">No notifications yet.</li>
-                <?php else: ?>
-                    <?php foreach ($branchNotifications as $bn): ?>
-                        <?php $isSeen = !empty($bn['is_seen']) || !empty($bn['is_read']); ?>
-                        <li class="px-3 py-2 mb-2 rounded border small <?php echo $isSeen ? 'notif-seen' : 'notif-unseen'; ?>">
-                            <div class="d-flex justify-content-between align-items-start gap-2">
-                                <div>
-                                    <span class="badge <?php echo $bn['notif_type'] === 'LOW_STOCK' ? 'bg-danger' : 'bg-warning text-dark'; ?>"><?php echo htmlspecialchars((string)$bn['notif_type']); ?></span>
-                                    <strong class="ms-1"><?php echo htmlspecialchars((string)$bn['title']); ?></strong>
-                                    <div class="mt-1"><?php echo htmlspecialchars((string)$bn['message']); ?></div>
-                                </div>
-                                <?php if (!$isSeen): ?>
-                                    <form method="POST" class="m-0">
-                                        <input type="hidden" name="action" value="mark_seen">
-                                        <input type="hidden" name="notif_id" value="<?php echo (int)$bn['id']; ?>">
-                                        <button type="submit" class="btn btn-sm btn-outline-primary py-0 px-2" style="font-size:0.72rem;" title="Mark as seen">Seen</button>
-                                    </form>
-                                <?php else: ?>
-                                    <span class="badge bg-secondary-subtle text-secondary" style="font-size:0.7rem;">Seen</span>
-                                <?php endif; ?>
+
+                <li class="px-2 py-1 bg-warning bg-opacity-25 rounded small fw-bold mb-1">
+                    <i class="fa-solid fa-industry me-1"></i> For Production Notifications (<?php echo count($productionNotifications); ?>)
+                </li>
+                <?php foreach ($productionNotifications as $pn): ?>
+                    <?php $isSeen = !empty($pn['is_seen']) || !empty($pn['is_read']); ?>
+                    <li class="px-2 py-2 mb-2 rounded border small <?php echo $isSeen ? 'notif-seen' : 'notif-unseen'; ?>">
+                        <div class="d-flex justify-content-between align-items-start gap-2">
+                            <div>
+                                <span class="badge bg-warning text-dark">FOR PRODUCTION</span>
+                                <strong class="ms-1"><?php echo htmlspecialchars((string)$pn['title']); ?></strong>
+                                <div class="mt-1"><?php echo htmlspecialchars((string)$pn['message']); ?></div>
                             </div>
-                        </li>
-                    <?php endforeach; ?>
-                <?php endif; ?>
+                            <?php if (!$isSeen): ?>
+                                <form method="POST" class="m-0">
+                                    <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
+                                    <input type="hidden" name="action" value="mark_seen">
+                                    <input type="hidden" name="notif_id" value="<?php echo (int)$pn['id']; ?>">
+                                    <button type="submit" class="btn btn-sm btn-outline-primary py-0 px-2" style="font-size:0.7rem;" title="Mark as seen">Seen</button>
+                                </form>
+                            <?php else: ?>
+                                <span class="badge bg-secondary-subtle text-secondary" style="font-size:0.7rem;">Seen</span>
+                            <?php endif; ?>
+                        </div>
+                    </li>
+                <?php endforeach; ?>
+
+                <li class="px-2 py-1 bg-info bg-opacity-25 rounded small fw-bold mb-1 mt-2">
+                    <i class="fa-solid fa-code-branch me-1"></i> Other-Branch Stock &amp; Threshold Notifications (<?php echo count($otherBranchStockNotifs); ?>)
+                </li>
+                <?php foreach ($otherBranchStockNotifs as $on): ?>
+                    <?php $isSeen = !empty($on['is_seen']) || !empty($on['is_read']); ?>
+                    <li class="px-2 py-2 mb-2 rounded border small <?php echo $isSeen ? 'notif-seen' : 'notif-unseen'; ?>">
+                        <div class="d-flex justify-content-between align-items-start gap-2">
+                            <div>
+                                <span class="badge bg-info text-dark"><?php echo htmlspecialchars((string)$on['notif_type']); ?></span>
+                                <strong class="ms-1"><?php echo htmlspecialchars((string)$on['title']); ?></strong>
+                                <div class="mt-1"><?php echo htmlspecialchars((string)$on['message']); ?></div>
+                            </div>
+                            <?php if (!$isSeen): ?>
+                                <form method="POST" class="m-0">
+                                    <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
+                                    <input type="hidden" name="action" value="mark_seen">
+                                    <input type="hidden" name="notif_id" value="<?php echo (int)$on['id']; ?>">
+                                    <button type="submit" class="btn btn-sm btn-outline-primary py-0 px-2" style="font-size:0.7rem;" title="Mark as seen">Seen</button>
+                                </form>
+                            <?php else: ?>
+                                <span class="badge bg-secondary-subtle text-secondary" style="font-size:0.7rem;">Seen</span>
+                            <?php endif; ?>
+                        </div>
+                    </li>
+                <?php endforeach; ?>
             </ul>
         </div>
     </div>
 
-    <!-- SHORTAGE & AUTO-TRANSFER WARNING BANNER -->
+    <?php if (!empty($_SESSION['last_manual_request_msg'])): ?>
+        <div class="alert alert-info alert-dismissible fade show py-2 px-3 small mb-3 no-print">
+            <?php echo htmlspecialchars((string)$_SESSION['last_manual_request_msg']); unset($_SESSION['last_manual_request_msg']); ?>
+            <button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button>
+        </div>
+    <?php endif; ?>
+
     <?php if (!empty($flashWarnings)): ?>
         <div class="alert alert-warning border-warning shadow-sm mb-3 no-print">
-            <div class="fw-bold mb-1"><i class="fa-solid fa-triangle-exclamation text-warning me-1"></i> Insufficient Local Inventory — Replenishment Request Sent</div>
+            <div class="fw-bold mb-1"><i class="fa-solid fa-triangle-exclamation text-warning me-1"></i> Insufficient Local Inventory — Routing Notice</div>
             <ul class="mb-0 small">
                 <?php foreach ($flashWarnings as $fw): ?>
                     <li><?php echo htmlspecialchars($fw); ?></li>
@@ -995,15 +1207,22 @@ unset($_SESSION['flash_shortage_warnings']);
         </div>
     <?php endif; ?>
 
-    <!-- ALERT MESSAGES -->
     <?php if ($msg === 'success_request'): ?>
-        <div class="alert alert-success alert-dismissible fade show py-2 px-3 small mb-3 no-print">Request successfully logged and consolidated!<button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button></div>
+        <div class="alert alert-success alert-dismissible fade show py-2 px-3 small mb-3 no-print">Request successfully logged, inventory updated, and routed!<button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button></div>
+    <?php elseif ($msg === 'production_ready'): ?>
+        <div class="alert alert-success alert-dismissible fade show py-2 px-3 small mb-3 no-print">Production item tagged as <strong>Done &amp; Ready for Delivery</strong>!<button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button></div>
+    <?php elseif ($msg === 'stock_updated'): ?>
+        <div class="alert alert-success alert-dismissible fade show py-2 px-3 small mb-3 no-print">Inventory stock updated!<button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button></div>
     <?php elseif ($msg === 'error_request'): ?>
         <div class="alert alert-danger alert-dismissible fade show py-2 px-3 small mb-3 no-print">
             <strong>Request Error:</strong> <?php echo htmlspecialchars((string)($_SESSION['last_request_error'] ?? 'Could not submit request.')); ?>
             <?php unset($_SESSION['last_request_error']); ?>
             <button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button>
         </div>
+    <?php elseif ($msg === 'error_locked_to_branch'): ?>
+        <div class="alert alert-danger alert-dismissible fade show py-2 px-3 small mb-3 no-print">This request is already accepted and locked to a branch. Only an Admin can change it.<button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button></div>
+    <?php elseif ($msg === 'request_unlocked'): ?>
+        <div class="alert alert-success alert-dismissible fade show py-2 px-3 small mb-3 no-print">Admin unlocked and updated the branch assignment.<button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button></div>
     <?php elseif ($msg === 'company_added'): ?>
         <div class="alert alert-success alert-dismissible fade show py-2 px-3 small mb-3 no-print">Company / Customer added successfully!<button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button></div>
     <?php elseif ($msg === 'company_exists'): ?>
@@ -1015,7 +1234,7 @@ unset($_SESSION['flash_shortage_warnings']);
     <?php elseif ($msg === 'shipping_accepted'): ?>
         <div class="alert alert-success alert-dismissible fade show py-2 px-3 small mb-3 no-print">Shipment successfully received and stored with Manifesting Code!<button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button></div>
     <?php elseif ($msg === 'request_approved'): ?>
-        <div class="alert alert-success alert-dismissible fade show py-2 px-3 small mb-3 no-print">Request approved successfully.<button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button></div>
+        <div class="alert alert-success alert-dismissible fade show py-2 px-3 small mb-3 no-print">Request accepted and locked to branch.<button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button></div>
     <?php elseif ($msg === 'request_rejected'): ?>
         <div class="alert alert-warning alert-dismissible fade show py-2 px-3 small mb-3 no-print">Request rejected with recorded reason.<button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button></div>
     <?php elseif ($msg !== ''): ?>
@@ -1069,7 +1288,7 @@ unset($_SESSION['flash_shortage_warnings']);
                 <hr class="text-muted my-3">
 
                 <div class="d-flex justify-content-between align-items-center mb-2">
-                    <label class="form-label mb-0 fw-semibold">Items to Request</label>
+                    <label class="form-label mb-0 fw-semibold">Items to Request (Makati Inventory)</label>
                     <div class="dropdown">
                         <input type="hidden" name="global_marking" id="global_marking_input" value="" required>
                         <button class="btn btn-sm btn-outline-primary dropdown-toggle fw-semibold" type="button" id="markingDropdownBtn" data-bs-toggle="dropdown" aria-expanded="false">
@@ -1101,7 +1320,7 @@ unset($_SESSION['flash_shortage_warnings']);
                             <div class="col-md-4 standard-fields">
                                 <label class="text-muted" style="font-size:0.75rem;">Item Name <span class="text-danger">*</span></label>
                                 <select name="item_ids[]" class="form-select" required>
-                                    <option value="" disabled selected>-- Select Item --</option>
+                                    <option value="" disabled selected>-- Select Makati Item --</option>
                                     <?php foreach ($items as $i): ?>
                                         <option value="<?php echo (int)$i['id']; ?>"><?php echo htmlspecialchars((string)$i['item_name'] . ' (Qty: ' . (int)$i['quantity'] . ')'); ?></option>
                                     <?php endforeach; ?>
@@ -1145,22 +1364,75 @@ unset($_SESSION['flash_shortage_warnings']);
             </form>
         </div>
 
-    <?php elseif ($tab === 'queues'): ?>
-        <h2 class="fw-bold"><i class="fa-solid fa-hourglass-half text-primary"></i> Pending Queues</h2>
+    <?php elseif ($tab === 'production'): ?>
+        <h2 class="fw-bold"><i class="fa-solid fa-industry text-primary"></i> For Production (Bookpaper &amp; Carbonless — Bicutan)</h2>
         <div class="card p-4">
             <div class="table-responsive">
                 <table class="table table-hover align-middle mb-0">
-                    <thead><tr><th>Req ID</th><th>Type</th><th>Company / Source</th><th>Requested Item &amp; Details</th><th>Marking</th><th>c/o Person</th><th>Qty</th><th>Actions</th></tr></thead>
+                    <thead><tr><th>Prod ID</th><th>Batch Ref</th><th>Requesting Branch</th><th>Item</th><th>Qty For Production</th><th>Status</th><th>Action</th></tr></thead>
+                    <tbody>
+                        <?php if (empty($production_data)): ?>
+                            <tr><td colspan="7" class="text-center text-muted py-4">No Bookpaper or Carbonless shortfall items currently For Production.</td></tr>
+                        <?php else: ?>
+                            <?php foreach ($production_data as $pd): ?>
+                                <?php $isReady = (($pd['production_status'] ?? '') === 'Ready for Delivery') || (($pd['status'] ?? '') === 'Ready for Delivery'); ?>
+                                <tr>
+                                    <td><code>#PRD-<?php echo (int)$pd['id']; ?></code></td>
+                                    <td><span class="bic-badge"><?php echo htmlspecialchars((string)($pd['batch_reference'] ?? 'N/A')); ?></span></td>
+                                    <td><strong><?php echo htmlspecialchars((string)($pd['source_branch_name'] ?? 'Makati')); ?></strong></td>
+                                    <td><strong><?php echo htmlspecialchars((string)$pd['item_name']); ?></strong></td>
+                                    <td><strong><?php echo number_format((float)($pd['quantity'] ?? 0)); ?></strong></td>
+                                    <td>
+                                        <?php if ($isReady): ?>
+                                            <span class="badge bg-success"><i class="fa-solid fa-check me-1"></i> Done — Ready for Delivery</span>
+                                        <?php else: ?>
+                                            <span class="badge bg-warning text-dark">For Production (Bicutan)</span>
+                                        <?php endif; ?>
+                                    </td>
+                                    <td>
+                                        <?php if (!$isReady): ?>
+                                            <form method="POST" class="m-0">
+                                                <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
+                                                <input type="hidden" name="action" value="mark_ready_for_delivery">
+                                                <input type="hidden" name="prod_req_id" value="<?php echo (int)$pd['id']; ?>">
+                                                <button type="submit" class="btn btn-sm btn-success fw-semibold">
+                                                    <i class="fa-solid fa-check-circle me-1"></i> Done — Ready for Delivery
+                                                </button>
+                                            </form>
+                                        <?php else: ?>
+                                            <span class="badge-success-soft">Ready for Delivery</span>
+                                        <?php endif; ?>
+                                    </td>
+                                </tr>
+                            <?php endforeach; ?>
+                        <?php endif; ?>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+    <?php elseif ($tab === 'queues'): ?>
+        <h2 class="fw-bold"><i class="fa-solid fa-hourglass-half text-primary"></i> Pending &amp; Locked Queues</h2>
+        <div class="card p-4">
+            <div class="table-responsive">
+                <table class="table table-hover align-middle mb-0">
+                    <thead><tr><th>Req ID</th><th>Type</th><th>Company / Source</th><th>Requested Item &amp; Details</th><th>Marking</th><th>c/o Person</th><th>Qty</th><th>Branch Lock</th><th>Actions</th></tr></thead>
                     <tbody>
                         <?php if (empty($queues_data)): ?>
-                            <tr><td colspan="8" class="text-center text-muted py-4">No pending requests in the queue.</td></tr>
+                            <tr><td colspan="9" class="text-center text-muted py-4">No pending requests in the queue.</td></tr>
                         <?php else: ?>
                             <?php foreach ($queues_data as $q): ?>
+                                <?php
+                                $isLocked = !empty($q['is_locked']);
+                                $accBranch = (string)($q['accepted_by_branch_name'] ?? '');
+                                $accBid = (int)($q['accepted_by_branch_id'] ?? 0);
+                                $canActHere = $canAcceptStock && (!$isLocked || $accBid === (int)$makatiBranchId || $isAdminUser);
+                                ?>
                                 <tr>
                                     <td><code>#<?php echo (int)$q['id']; ?></code></td>
                                     <td>
-                                        <?php if (($q['request_type'] ?? '') === 'AUTO_TRANSFER'): ?>
-                                            <span class="badge bg-warning text-dark">Auto-Transfer</span>
+                                        <?php if (in_array((string)($q['request_type'] ?? ''), ['AUTO_TRANSFER', 'MANUAL_TRANSFER'], true)): ?>
+                                            <span class="badge bg-warning text-dark"><?php echo htmlspecialchars((string)$q['request_type']); ?></span>
                                         <?php elseif (($q['request_type'] ?? '') === 'SPECIAL'): ?>
                                             <span class="badge-special">SPECIAL</span>
                                         <?php else: ?>
@@ -1180,20 +1452,41 @@ unset($_SESSION['flash_shortage_warnings']);
                                     <td><?php echo !empty($q['care_of']) ? "<span class='badge-co'>c/o " . htmlspecialchars((string)$q['care_of']) . '</span>' : '-'; ?></td>
                                     <td><strong><?php echo number_format((float)($q['quantity'] ?? 0)); ?></strong></td>
                                     <td>
-                                        <?php if (canApproveOrRejectQueues()): ?>
+                                        <?php if ($isLocked && $accBranch !== ''): ?>
+                                            <span class="badge bg-success"><i class="fa-solid fa-lock me-1"></i> Accepted by <?php echo htmlspecialchars($accBranch); ?></span>
+                                        <?php else: ?>
+                                            <span class="badge bg-secondary">Open</span>
+                                        <?php endif; ?>
+                                    </td>
+                                    <td>
+                                        <?php if ($canActHere && (string)$q['status'] === 'Pending'): ?>
                                             <form method="POST" class="d-inline">
+                                                <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
                                                 <input type="hidden" name="action" value="approve_request">
                                                 <input type="hidden" name="req_id" value="<?php echo (int)$q['id']; ?>">
-                                                <button type="submit" class="btn btn-sm btn-success">Approve</button>
+                                                <button type="submit" class="btn btn-sm btn-success">Accept &amp; Lock</button>
                                             </form>
                                             <form method="POST" class="d-inline-flex gap-1 align-items-center">
+                                                <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
                                                 <input type="hidden" name="action" value="reject_request">
                                                 <input type="hidden" name="req_id" value="<?php echo (int)$q['id']; ?>">
-                                                <input type="text" name="rejection_reason" class="form-control form-control-sm" placeholder="Reason..." required style="width:130px;">
+                                                <input type="text" name="rejection_reason" class="form-control form-control-sm" placeholder="Reason..." required style="width:120px;">
                                                 <button type="submit" class="btn btn-sm btn-danger">Reject</button>
                                             </form>
+                                        <?php elseif ($isAdminUser): ?>
+                                            <form method="POST" class="d-inline-flex gap-1 align-items-center">
+                                                <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
+                                                <input type="hidden" name="action" value="admin_unlock_request">
+                                                <input type="hidden" name="req_id" value="<?php echo (int)$q['id']; ?>">
+                                                <select name="override_branch_id" class="form-select form-select-sm" style="width:125px;">
+                                                    <?php foreach ($allBranchesList as $ab): ?>
+                                                        <option value="<?php echo (int)$ab['id']; ?>"><?php echo htmlspecialchars((string)$ab['name']); ?></option>
+                                                    <?php endforeach; ?>
+                                                </select>
+                                                <button type="submit" class="btn btn-sm btn-warning text-dark">Admin Override</button>
+                                            </form>
                                         <?php else: ?>
-                                            <span class="badge-warning-soft">Pending Approval</span>
+                                            <span class="badge-warning-soft"><?php echo $isLocked ? 'Locked to Branch' : 'Pending (Ops/Log/Admin)'; ?></span>
                                         <?php endif; ?>
                                     </td>
                                 </tr>
@@ -1260,17 +1553,19 @@ unset($_SESSION['flash_shortage_warnings']);
                             <th class="text-center">On-Hand Qty</th>
                             <th class="text-center">Threshold</th>
                             <th>Adjust Stock</th>
+                            <th>Request From Other Branches</th>
                         </tr>
                     </thead>
                     <tbody>
                         <?php if (empty($branch_inventory)): ?>
-                            <tr><td colspan="7" class="text-center text-muted py-4">No inventory items found for Makati branch. Use Single Add or Import Excel above.</td></tr>
+                            <tr><td colspan="8" class="text-center text-muted py-4">No inventory items found for Makati branch. Use Single Add or Import Excel above.</td></tr>
                         <?php else: ?>
                             <?php foreach ($branch_inventory as $inv): ?>
                                 <?php
                                 $qtyVal  = (int)($inv['quantity'] ?? 0);
                                 $thresh  = (int)($inv['safety_stock'] ?? 15);
                                 $isBelow = $qtyVal < $thresh;
+                                $isProdItem = function_exists('getItemReplenishmentPolicy') && (getItemReplenishmentPolicy((string)$inv['item_name']) === 'bicutan_production');
                                 ?>
                                 <tr>
                                     <td><code><?php echo htmlspecialchars((string)($inv['external_item_id'] ?? $inv['id'])); ?></code></td>
@@ -1284,11 +1579,27 @@ unset($_SESSION['flash_shortage_warnings']);
                                     <td class="text-center"><?php echo number_format($thresh); ?></td>
                                     <td>
                                         <form method="POST" class="d-inline-flex gap-1">
+                                            <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
                                             <input type="hidden" name="action" value="adjust_item_qty">
                                             <input type="hidden" name="item_id" value="<?php echo (int)$inv['id']; ?>">
                                             <input type="number" name="quantity" class="form-control form-control-sm" style="width:85px;" min="0" value="<?php echo $qtyVal; ?>">
                                             <button type="submit" class="btn btn-sm btn-outline-primary">Save</button>
                                         </form>
+                                    </td>
+                                    <td>
+                                        <?php if ($isBelow && !$isProdItem): ?>
+                                            <form method="POST" class="d-inline-flex gap-1 align-items-center">
+                                                <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
+                                                <input type="hidden" name="action" value="manual_request_other_branches">
+                                                <input type="hidden" name="item_id" value="<?php echo (int)$inv['id']; ?>">
+                                                <input type="number" name="request_qty" class="form-control form-control-sm" style="width:70px;" min="1" value="<?php echo max(1, $thresh - $qtyVal); ?>">
+                                                <button type="submit" class="btn btn-sm btn-outline-info">Request Stock</button>
+                                            </form>
+                                        <?php elseif ($isProdItem): ?>
+                                            <span class="badge bg-warning text-dark">Bicutan Production</span>
+                                        <?php else: ?>
+                                            <span class="text-muted small">-</span>
+                                        <?php endif; ?>
                                     </td>
                                 </tr>
                             <?php endforeach; ?>
@@ -1522,7 +1833,7 @@ unset($_SESSION['flash_shortage_warnings']);
              FROM dbo.stock_requests r
              LEFT JOIN dbo.companies c ON r.company_id = c.id
              LEFT JOIN dbo.items i ON r.item_id = i.id
-             WHERE r.status IN ('Approved', 'Shipped', 'Shipping Already Accepted')
+             WHERE r.status IN ('Approved', 'Shipped', 'Shipping Already Accepted', 'Ready for Delivery')
                AND (r.receiving_status IS NULL OR r.receiving_status != 'Manifested')
              ORDER BY CASE r.priority WHEN 'Rush' THEN 1 WHEN '2-3 Days' THEN 2 WHEN 'Willing to Wait' THEN 3 ELSE 4 END ASC, r.updated_at DESC"
         )->fetchAll();
@@ -1610,6 +1921,7 @@ unset($_SESSION['flash_shortage_warnings']);
             <div class="modal-dialog modal-dialog-centered">
                 <div class="modal-content">
                     <form method="POST" action="?tab=tracking">
+                        <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
                         <input type="hidden" name="action" value="confirm_receiving">
                         <input type="hidden" name="req_id" id="modal_req_id">
                         <div class="modal-header">
@@ -1668,6 +1980,7 @@ unset($_SESSION['flash_shortage_warnings']);
                         <option value="Pending" <?php echo ($q_status === 'Pending') ? 'selected' : ''; ?>>Pending</option>
                         <option value="Approved" <?php echo ($q_status === 'Approved') ? 'selected' : ''; ?>>Approved</option>
                         <option value="Shipped" <?php echo ($q_status === 'Shipped') ? 'selected' : ''; ?>>Shipped</option>
+                        <option value="Ready for Delivery" <?php echo ($q_status === 'Ready for Delivery') ? 'selected' : ''; ?>>Ready for Delivery</option>
                         <option value="Completed" <?php echo ($q_status === 'Completed') ? 'selected' : ''; ?>>Completed</option>
                         <option value="Rejected" <?php echo ($q_status === 'Rejected') ? 'selected' : ''; ?>>Rejected</option>
                     </select>
@@ -1737,7 +2050,7 @@ unset($_SESSION['flash_shortage_warnings']);
                                     <td>
                                         <?php
                                         $qst = (string)($qr['status'] ?? 'Pending');
-                                        if (in_array($qst, ['Approved', 'Shipped', 'Completed'], true)): ?><span class="badge-success-soft"><?php echo htmlspecialchars($qst); ?></span>
+                                        if (in_array($qst, ['Approved', 'Shipped', 'Completed', 'Ready for Delivery'], true)): ?><span class="badge-success-soft"><?php echo htmlspecialchars($qst); ?></span>
                                         <?php elseif ($qst === 'Rejected'): ?><span class="badge-danger-soft"><?php echo htmlspecialchars($qst); ?></span>
                                         <?php else: ?><span class="badge-warning-soft"><?php echo htmlspecialchars($qst); ?></span><?php endif; ?>
                                     </td>
@@ -1766,6 +2079,7 @@ unset($_SESSION['flash_shortage_warnings']);
             <div class="col-md-6">
                 <div class="card p-4 mb-3">
                     <form action="?tab=markings" method="POST">
+                        <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
                         <input type="hidden" name="action" value="add_marking">
                         <label class="form-label">Add New Marking Tag</label>
                         <div class="input-group">
@@ -1795,6 +2109,7 @@ unset($_SESSION['flash_shortage_warnings']);
             <div class="col-md-6">
                 <div class="card p-4 mb-3">
                     <form action="?tab=markings" method="POST">
+                        <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
                         <input type="hidden" name="action" value="add_salesperson">
                         <label class="form-label">Add Salesperson / Account Person</label>
                         <div class="input-group">
@@ -1830,6 +2145,7 @@ unset($_SESSION['flash_shortage_warnings']);
             <div class="modal-dialog modal-dialog-centered">
                 <div class="modal-content">
                     <form action="?tab=markings" method="POST">
+                        <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
                         <input type="hidden" name="action" value="edit_marking">
                         <input type="hidden" name="marking_id" id="edit_marking_id">
                         <div class="modal-header"><h5 class="modal-title fw-bold">Edit Marking Tag</h5><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
@@ -1844,6 +2160,7 @@ unset($_SESSION['flash_shortage_warnings']);
             <div class="modal-dialog modal-dialog-centered">
                 <div class="modal-content">
                     <form action="?tab=markings" method="POST">
+                        <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
                         <input type="hidden" name="action" value="edit_salesperson">
                         <input type="hidden" name="salesperson_id" id="edit_salesperson_id">
                         <div class="modal-header"><h5 class="modal-title fw-bold">Edit Salesperson Name</h5><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>

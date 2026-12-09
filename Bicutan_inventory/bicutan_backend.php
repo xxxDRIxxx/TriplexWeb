@@ -25,6 +25,22 @@ date_default_timezone_set('Asia/Manila');
 require_once __DIR__ . '/../config/db.php';
 require_once __DIR__ . '/../includes/portal_helpers.php';
 
+// 30-second inactivity/login timeout for Bicutan branch only
+if (function_exists('enforceBicutanThirtySecondTimeout')) {
+    enforceBicutanThirtySecondTimeout('bicutan_login.php?timeout=1');
+} else {
+    $nowTs = time();
+    $lastAct = isset($_SESSION['bicutan_last_activity']) ? (int)$_SESSION['bicutan_last_activity'] : $nowTs;
+    if (($nowTs - $lastAct) > 30) {
+        $_SESSION = [];
+        session_destroy();
+        session_start();
+        header('Location: bicutan_login.php?timeout=1');
+        exit;
+    }
+    $_SESSION['bicutan_last_activity'] = $nowTs;
+}
+
 try {
     $pdo = getDbConnection();
 } catch (Throwable $e) {
@@ -35,8 +51,12 @@ try {
          </div>");
 }
 
-ensurePortalSchema($pdo);
-ensureNotificationSchema($pdo);
+if (function_exists('ensurePortalSchema')) {
+    ensurePortalSchema($pdo);
+}
+if (function_exists('ensureNotificationSchema')) {
+    ensureNotificationSchema($pdo);
+}
 
 $ddlStatements = [
     "IF OBJECT_ID('dbo.request_transactions', 'U') IS NULL
@@ -88,26 +108,32 @@ if ($markCount === 0) {
 }
 
 $columns_to_check = [
-    'company_id'        => 'INT NULL',
-    'branch_id'         => 'INT NULL',
-    'source_branch_id'  => 'INT NULL',
-    'parent_request_id' => 'INT NULL',
-    'is_auto_transfer'  => 'BIT NOT NULL DEFAULT 0',
-    'rejection_reason'  => 'NVARCHAR(500) NULL',
-    'batch_reference'   => 'NVARCHAR(50) NULL',
-    'target_date'       => 'DATE NULL',
-    'request_type'      => "NVARCHAR(50) NOT NULL DEFAULT 'STANDARD'",
-    'paper_item_name'   => 'NVARCHAR(255) NULL',
-    'special_cut_size'  => 'NVARCHAR(100) NULL',
-    'width'             => 'DECIMAL(10,2) NULL',
-    'height'            => 'DECIMAL(10,2) NULL',
-    'unit'              => 'NVARCHAR(50) NULL',
-    'marking'           => 'NVARCHAR(100) NULL',
-    'care_of'           => 'NVARCHAR(255) NULL',
-    'manifesting_code'  => 'NVARCHAR(100) NULL',
-    'received_at'       => 'DATETIME2 NULL',
-    'receiving_status'  => "NVARCHAR(50) NOT NULL DEFAULT 'For Receiving'",
-    'updated_at'        => 'DATETIME2 NOT NULL DEFAULT SYSDATETIME()',
+    'company_id'              => 'INT NULL',
+    'branch_id'               => 'INT NULL',
+    'source_branch_id'        => 'INT NULL',
+    'parent_request_id'       => 'INT NULL',
+    'is_auto_transfer'        => 'BIT NOT NULL DEFAULT 0',
+    'rejection_reason'        => 'NVARCHAR(500) NULL',
+    'production_status'       => 'NVARCHAR(60) NULL',
+    'is_locked'               => 'BIT NOT NULL DEFAULT 0',
+    'accepted_by_branch_id'   => 'INT NULL',
+    'accepted_by_branch_name' => 'NVARCHAR(120) NULL',
+    'accepted_by_role'        => 'NVARCHAR(80) NULL',
+    'accepted_at'             => 'DATETIME2 NULL',
+    'batch_reference'         => 'NVARCHAR(50) NULL',
+    'target_date'             => 'DATE NULL',
+    'request_type'            => "NVARCHAR(50) NOT NULL DEFAULT 'STANDARD'",
+    'paper_item_name'         => 'NVARCHAR(255) NULL',
+    'special_cut_size'        => 'NVARCHAR(100) NULL',
+    'width'                   => 'DECIMAL(10,2) NULL',
+    'height'                  => 'DECIMAL(10,2) NULL',
+    'unit'                    => 'NVARCHAR(50) NULL',
+    'marking'                 => 'NVARCHAR(100) NULL',
+    'care_of'                 => 'NVARCHAR(255) NULL',
+    'manifesting_code'        => 'NVARCHAR(100) NULL',
+    'received_at'             => 'DATETIME2 NULL',
+    'receiving_status'        => "NVARCHAR(50) NOT NULL DEFAULT 'For Receiving'",
+    'updated_at'              => 'DATETIME2 NOT NULL DEFAULT SYSDATETIME()',
 ];
 $checkColStmt = $pdo->prepare("SELECT COL_LENGTH('dbo.stock_requests', :col_name)");
 foreach ($columns_to_check as $column => $definition) {
@@ -132,6 +158,9 @@ if ($search_query !== '') {
     logQueryActivity($pdo, 'Bicutan Inventory', ['q' => $search_query]);
 }
 
+// =========================================================
+// MARK NOTIFICATION AS SEEN (KEEP IN LIST, DO NOT HIGHLIGHT)
+// =========================================================
 if (isset($_POST['action']) && in_array($_POST['action'], ['mark_seen', 'dismiss_notification'], true)) {
     $notifId = (int)($_POST['notif_id'] ?? 0);
     if ($notifId > 0) {
@@ -149,43 +178,171 @@ if (isset($_POST['action']) && $_POST['action'] === 'mark_all_seen') {
     exit;
 }
 
-if (isset($_POST['action']) && in_array($_POST['action'], ['approve_request', 'reject_request'], true)) {
-    if (!canApproveOrRejectQueues()) {
-        logSecurityEvent($pdo, 'UNAUTHORIZED_QUEUE_ACTION', "Blocked queue action by role '{$_SESSION['role']}'");
-        header('Location: ?tab=queues&msg=error_unauthorized');
-        exit;
+// =========================================================
+// FOR PRODUCTION: TAG AS DONE & READY FOR DELIVERY
+// =========================================================
+if (isset($_POST['action']) && $_POST['action'] === 'mark_ready_for_delivery') {
+    if (!hash_equals((string)$_SESSION['csrf_token'], (string)($_POST['csrf_token'] ?? ''))) {
+        die('Invalid CSRF token.');
+    }
+    $prodId = (int)($_POST['prod_req_id'] ?? 0);
+    if ($prodId > 0) {
+        $pStmt = $pdo->prepare("SELECT * FROM dbo.stock_requests WHERE id = :id");
+        $pStmt->execute([':id' => $prodId]);
+        $pRow = $pStmt->fetch(PDO::FETCH_ASSOC);
+
+        if ($pRow) {
+            $upd = $pdo->prepare(
+                "UPDATE dbo.stock_requests
+                 SET production_status = 'Ready for Delivery',
+                     status = 'Ready for Delivery',
+                     receiving_status = 'Ready for Delivery',
+                     updated_at = SYSDATETIME()
+                 WHERE id = :id"
+            );
+            $upd->execute([':id' => $prodId]);
+
+            if (!empty($pRow['source_branch_id'])) {
+                $itemLabel = (string)($pRow['paper_item_name'] ?? 'Production Item');
+                $qtyVal    = (int)($pRow['quantity'] ?? 0);
+                createPortalNotification(
+                    $pdo,
+                    (int)$pRow['source_branch_id'],
+                    'PRODUCTION_READY',
+                    "Production Done — Ready for Delivery",
+                    "Production for {$qtyVal} unit(s) of {$itemLabel} (#{$prodId}) in Bicutan is DONE and Ready for Delivery.",
+                    (int)$bicutanBranchId,
+                    !empty($pRow['item_id']) ? (int)$pRow['item_id'] : null,
+                    $prodId,
+                    null,
+                    'PRODUCTION'
+                );
+            }
+            logSecurityEvent($pdo, 'PRODUCTION_READY_FOR_DELIVERY', "Marked production request #{$prodId} as Done & Ready for Delivery");
+        }
+    }
+    header('Location: ?tab=production&msg=production_ready');
+    exit;
+}
+
+// =========================================================
+// MANUAL REQUEST STOCK FROM OTHER BRANCHES (BELOW MIN THRESHOLD)
+// =========================================================
+if (isset($_POST['action']) && $_POST['action'] === 'manual_request_other_branches') {
+    if (!hash_equals((string)$_SESSION['csrf_token'], (string)($_POST['csrf_token'] ?? ''))) {
+        die('Invalid CSRF token.');
+    }
+    $iid = (int)($_POST['item_id'] ?? 0);
+    $reqQty = max(1, (int)($_POST['request_qty'] ?? 1));
+    $actorName = (string)($_SESSION['name'] ?? $_SESSION['username'] ?? 'Bicutan User');
+
+    $res = requestStockFromOtherBranchesManual($pdo, (int)$bicutanBranchId, $iid, $reqQty, $actorName);
+    $_SESSION['last_manual_request_msg'] = $res['message'];
+    logSecurityEvent($pdo, 'MANUAL_STOCK_REQUEST', $res['message']);
+    header('Location: ?tab=inventory&msg=manual_stock_requested');
+    exit;
+}
+
+// =========================================================
+// ACCEPT / REJECT / ADMIN LOCK OVERRIDE ON QUEUE REQUESTS
+// =========================================================
+if (isset($_POST['action']) && in_array($_POST['action'], ['approve_request', 'reject_request', 'admin_unlock_request'], true)) {
+    if (!hash_equals((string)$_SESSION['csrf_token'], (string)($_POST['csrf_token'] ?? ''))) {
+        die('Invalid CSRF token.');
     }
 
     $reqId  = (int)($_POST['req_id'] ?? 0);
     $reason = trim((string)($_POST['rejection_reason'] ?? ''));
+
+    if ($_POST['action'] === 'admin_unlock_request') {
+        if (!isAdminOnlyRole()) {
+            header('Location: ?tab=queues&msg=error_admin_only');
+            exit;
+        }
+        $overrideBranchId = (int)($_POST['override_branch_id'] ?? $bicutanBranchId);
+        $overrideBranchName = getBranchNameById($pdo, $overrideBranchId);
+        $upd = $pdo->prepare(
+            "UPDATE dbo.stock_requests
+             SET is_locked = 0,
+                 status = 'Pending',
+                 branch_id = :bid,
+                 accepted_by_branch_id = NULL,
+                 accepted_by_branch_name = NULL,
+                 accepted_by_role = NULL,
+                 accepted_at = NULL,
+                 updated_at = SYSDATETIME()
+             WHERE id = :id"
+        );
+        $upd->execute([':bid' => $overrideBranchId, ':id' => $reqId]);
+        logSecurityEvent($pdo, 'ADMIN_UNLOCK_REQUEST', "Admin unlocked request #{$reqId} and assigned to {$overrideBranchName}");
+        header('Location: ?tab=queues&msg=request_unlocked');
+        exit;
+    }
+
+    if (!canAcceptOrRejectBranchStock()) {
+        logSecurityEvent($pdo, 'UNAUTHORIZED_QUEUE_ACTION', "Blocked queue action by role '{$_SESSION['role']}'");
+        header('Location: ?tab=queues&msg=error_unauthorized');
+        exit;
+    }
 
     if ($_POST['action'] === 'reject_request' && $reason === '') {
         header('Location: ?tab=queues&msg=missing_reject_reason');
         exit;
     }
 
-    $reqStmt = $pdo->prepare("SELECT * FROM dbo.stock_requests WHERE id = :id AND status = 'Pending'");
+    $reqStmt = $pdo->prepare("SELECT * FROM dbo.stock_requests WHERE id = :id");
     $reqStmt->execute([':id' => $reqId]);
     $reqRow = $reqStmt->fetch(PDO::FETCH_ASSOC);
 
     if ($reqRow) {
+        $isLocked = (int)($reqRow['is_locked'] ?? 0) === 1;
+        $acceptedByBid = (int)($reqRow['accepted_by_branch_id'] ?? 0);
+
+        if ($isLocked && $acceptedByBid > 0 && $acceptedByBid !== (int)$bicutanBranchId && !isAdminOnlyRole()) {
+            header('Location: ?tab=queues&msg=error_locked_to_branch');
+            exit;
+        }
+
         $pdo->beginTransaction();
         try {
-            $isAutoTransfer = ((int)($reqRow['is_auto_transfer'] ?? 0) === 1) || (($reqRow['request_type'] ?? '') === 'AUTO_TRANSFER');
-            $newStatus      = ($_POST['action'] === 'approve_request') ? 'Approved' : 'Rejected';
+            $isTransfer = in_array((string)($reqRow['request_type'] ?? ''), ['AUTO_TRANSFER', 'MANUAL_TRANSFER'], true)
+                || ((int)($reqRow['is_auto_transfer'] ?? 0) === 1);
+            $newStatus = ($_POST['action'] === 'approve_request') ? 'Approved' : 'Rejected';
+            $actorRole = (string)($_SESSION['role'] ?? $_SESSION['role_name'] ?? 'Operations');
+            $acceptingBranchName = getBranchNameById($pdo, (int)$bicutanBranchId);
 
-            $upd = $pdo->prepare(
-                "UPDATE dbo.stock_requests
-                 SET status = :st,
-                     rejection_reason = :reason,
-                     updated_at = SYSDATETIME()
-                 WHERE id = :id"
-            );
-            $upd->execute([
-                ':st'     => $newStatus,
-                ':reason' => $newStatus === 'Rejected' ? substr($reason, 0, 495) : null,
-                ':id'     => $reqId,
-            ]);
+            if ($newStatus === 'Approved') {
+                $upd = $pdo->prepare(
+                    "UPDATE dbo.stock_requests
+                     SET status = 'Approved',
+                         is_locked = 1,
+                         accepted_by_branch_id = :abid,
+                         accepted_by_branch_name = :abname,
+                         accepted_by_role = :arole,
+                         accepted_at = SYSDATETIME(),
+                         rejection_reason = NULL,
+                         updated_at = SYSDATETIME()
+                     WHERE id = :id"
+                );
+                $upd->execute([
+                    ':abid'   => $bicutanBranchId,
+                    ':abname' => $acceptingBranchName,
+                    ':arole'  => $actorRole,
+                    ':id'     => $reqId,
+                ]);
+            } else {
+                $upd = $pdo->prepare(
+                    "UPDATE dbo.stock_requests
+                     SET status = 'Rejected',
+                         rejection_reason = :reason,
+                         updated_at = SYSDATETIME()
+                     WHERE id = :id"
+                );
+                $upd->execute([
+                    ':reason' => substr($reason, 0, 495),
+                    ':id'     => $reqId,
+                ]);
+            }
 
             $targetItemId = (int)($reqRow['item_id'] ?? 0);
             $reqQty       = max(0, (int)($reqRow['quantity'] ?? 0));
@@ -194,33 +351,33 @@ if (isset($_POST['action']) && in_array($_POST['action'], ['approve_request', 'r
                 deductItemStockSafely($pdo, $targetItemId, $reqQty);
             }
 
-            if ($isAutoTransfer && !empty($reqRow['source_branch_id'])) {
-                $donorBranchId = (int)$reqRow['branch_id'];
-                $reqBranchId   = (int)$reqRow['source_branch_id'];
-                $itemLabel     = (string)($reqRow['paper_item_name'] ?? 'Requested Item');
+            if ($isTransfer && !empty($reqRow['source_branch_id'])) {
+                $reqBranchId = (int)$reqRow['source_branch_id'];
+                $itemLabel   = (string)($reqRow['paper_item_name'] ?? 'Requested Item');
 
-                $respTitle = "Auto-Transfer Request {$newStatus}";
-                $respMsg   = $newStatus === 'Approved'
-                    ? "Your automatic cross-branch request (#{$reqId}) for {$reqQty} unit(s) of {$itemLabel} was APPROVED by Bicutan and stock was deducted."
-                    : "Your automatic cross-branch request (#{$reqId}) for {$reqQty} unit(s) of {$itemLabel} was REJECTED by Bicutan. Reason: {$reason}";
+                $respTitle = ($newStatus === 'Approved')
+                    ? "Accepted by {$acceptingBranchName} (Locked)"
+                    : "Stock Request {$newStatus} by {$acceptingBranchName}";
+                $respMsg   = ($newStatus === 'Approved')
+                    ? "Request (#{$reqId}) for {$reqQty} unit(s) of {$itemLabel} was ACCEPTED by {$acceptingBranchName} and locked to that branch."
+                    : "Request (#{$reqId}) for {$reqQty} unit(s) of {$itemLabel} was REJECTED by {$acceptingBranchName}. Reason: {$reason}";
 
-                $notif = $pdo->prepare(
-                    "INSERT INTO dbo.branch_notifications
-                     (target_branch_id, source_branch_id, item_id, related_request_id, notif_type, title, message, is_seen, is_read)
-                     VALUES (:tbid, :sbid, :iid, :rid, 'TRANSFER_RESPONSE', :title, :msg, 0, 0)"
+                createPortalNotification(
+                    $pdo,
+                    $reqBranchId,
+                    'TRANSFER_RESPONSE',
+                    $respTitle,
+                    $respMsg,
+                    (int)$bicutanBranchId,
+                    $targetItemId > 0 ? $targetItemId : null,
+                    $reqId,
+                    null,
+                    'OTHER_BRANCH_STOCK'
                 );
-                $notif->execute([
-                    ':tbid'  => $reqBranchId,
-                    ':sbid'  => $donorBranchId,
-                    ':iid'   => $targetItemId > 0 ? $targetItemId : null,
-                    ':rid'   => $reqId,
-                    ':title' => $respTitle,
-                    ':msg'   => $respMsg,
-                ]);
             }
 
             $pdo->commit();
-            logSecurityEvent($pdo, strtoupper($_POST['action']), "Bicutan set request #{$reqId} to {$newStatus}");
+            logSecurityEvent($pdo, strtoupper($_POST['action']), "Bicutan processed request #{$reqId} -> {$newStatus}");
         } catch (Throwable $e) {
             if ($pdo->inTransaction()) {
                 $pdo->rollBack();
@@ -233,6 +390,9 @@ if (isset($_POST['action']) && in_array($_POST['action'], ['approve_request', 'r
     exit;
 }
 
+// =========================================================
+// STOCK ADJUSTMENT (WITH LOW-STOCK NOTIFICATION CHECK)
+// =========================================================
 if (isset($_POST['action']) && $_POST['action'] === 'adjust_item_qty') {
     $itemId = (int)($_POST['item_id'] ?? 0);
     $newQty = max(0, (int)($_POST['quantity'] ?? 0));
@@ -248,9 +408,11 @@ if (isset($_POST['action']) && $_POST['action'] === 'adjust_item_qty') {
 
 $catalogResult = handleCatalogImportAndAdd($pdo, (int)$bicutanBranchId, 'Bicutan');
 if ($catalogResult !== null) {
-    $redirectTab = in_array((string)($_POST['catalog_action'] ?? ''), ['add_single_item', 'import_items_excel', 'add_inventory_item', 'import_inventory_file', 'add_item_single', 'import_inventory'], true)
-        ? 'inventory'
-        : 'companies';
+    $catAct = strtolower(trim((string)($_POST['catalog_action'] ?? '')));
+    $isItemCat = in_array($catAct, ['add_single_item', 'import_items_excel', 'add_inventory_item', 'import_inventory_file', 'add_item_single', 'import_inventory'], true)
+        || !empty($_FILES['inventory_import_file']['tmp_name'])
+        || !empty($_FILES['item_excel']['tmp_name']);
+    $redirectTab = $isItemCat ? 'inventory' : 'companies';
     header("Location: ?tab={$redirectTab}&msg=" . urlencode($catalogResult));
     exit;
 }
@@ -263,8 +425,9 @@ if (isset($_GET['action']) && $_GET['action'] === 'export_csv') {
     $output = fopen('php://output', 'w');
     fputcsv($output, [
         'Transaction / Request Number', 'Company', 'Item ID / SKU', 'Item Name', 'Quantity',
-        'Transaction Status', 'Date Created', 'Date Received', 'Requested By',
-        'Manifest ID', 'Priority', 'Request Type', 'Marking', 'Care Of', 'Special Cut Details', 'Rejection Reason',
+        'Transaction Status', 'Production Status', 'Accepted By Branch', 'Locked',
+        'Date Created', 'Date Received', 'Requested By', 'Manifest ID', 'Priority',
+        'Request Type', 'Marking', 'Care Of', 'Special Cut Details', 'Rejection Reason',
     ]);
 
     $stmt = $pdo->query(
@@ -287,6 +450,9 @@ if (isset($_GET['action']) && $_GET['action'] === 'export_csv') {
             $row['resolved_item_name'] ?? 'N/A',
             $row['quantity'] ?? 0,
             $row['status'] ?? '',
+            $row['production_status'] ?? '',
+            $row['accepted_by_branch_name'] ?? '',
+            !empty($row['is_locked']) ? 'YES' : 'NO',
             $row['created_at'] ?? '',
             $row['received_at'] ?? '',
             $row['requested_by'] ?? '',
@@ -316,7 +482,7 @@ if (isset($_POST['action']) && $_POST['action'] === 'confirm_receiving') {
                  updated_at = SYSDATETIME(),
                  receiving_status = 'Manifested',
                  status = 'Completed'
-             WHERE id = :id AND status IN ('Approved', 'Shipped', 'Shipping Already Accepted')"
+             WHERE id = :id AND status IN ('Approved', 'Shipped', 'Shipping Already Accepted', 'Ready for Delivery')"
         );
         $stmt->execute([':code' => $manifesting_code, ':id' => $req_id]);
         logSecurityEvent($pdo, 'CONFIRM_RECEIVING', "Bicutan received request #{$req_id} with Manifest ID '{$manifesting_code}'");
@@ -394,14 +560,12 @@ if (isset($_GET['action']) && $_GET['action'] === 'delete_salesperson') {
 $companies_list   = $pdo->query('SELECT * FROM dbo.companies ORDER BY company_name ASC')->fetchAll();
 $markings_list    = $pdo->query('SELECT * FROM dbo.markings ORDER BY name ASC')->fetchAll();
 $salesperson_list = $pdo->query('SELECT * FROM dbo.salespersons ORDER BY name ASC')->fetchAll();
+$allBranchesList  = $pdo->query('SELECT id, name FROM dbo.branches ORDER BY name ASC')->fetchAll();
 
-if ($canSeeAllBranches) {
-    $items = $pdo->query('SELECT i.*, b.name AS branch_name FROM dbo.items i LEFT JOIN dbo.branches b ON i.branch_id = b.id ORDER BY i.item_name ASC')->fetchAll();
-} else {
-    $itemDropStmt = $pdo->prepare('SELECT i.*, b.name AS branch_name FROM dbo.items i LEFT JOIN dbo.branches b ON i.branch_id = b.id WHERE i.branch_id = :bid ORDER BY i.item_name ASC');
-    $itemDropStmt->execute([':bid' => $bicutanBranchId]);
-    $items = $itemDropStmt->fetchAll();
-}
+// Order form items: Bicutan's own branch inventory
+$ownOrderStmt = $pdo->prepare('SELECT i.*, b.name AS branch_name FROM dbo.items i LEFT JOIN dbo.branches b ON i.branch_id = b.id WHERE i.branch_id = :bid ORDER BY i.item_name ASC');
+$ownOrderStmt->execute([':bid' => $bicutanBranchId]);
+$items = $ownOrderStmt->fetchAll();
 
 $itemNameLookup = [];
 foreach ($items as $itRow) {
@@ -409,14 +573,14 @@ foreach ($items as $itRow) {
 }
 
 // =========================================================
-// BULK REQUEST SUBMISSION + STAKEHOLDER NOTIFICATIONS + SOURCING RULES
+// BULK REQUEST SUBMISSION + STOCK DEDUCTION + PRODUCTION / OTHER-BRANCH ROUTING
 // =========================================================
 if (isset($_POST['action']) && in_array($_POST['action'], ['submit_bicutan_request', 'submit_bulk_request'], true)) {
     if (!hash_equals((string)$_SESSION['csrf_token'], (string)($_POST['csrf_token'] ?? ''))) {
         die('Invalid CSRF token.');
     }
 
-    $requested_by   = (string)($_SESSION['name'] ?? 'Bicutan Hub User');
+    $requested_by   = (string)($_SESSION['name'] ?? $_SESSION['username'] ?? 'Bicutan Hub User');
     $company_id     = isset($_POST['company_id']) && $_POST['company_id'] !== '' ? (int)$_POST['company_id'] : 0;
     $new_company    = isset($_POST['new_company']) ? trim((string)$_POST['new_company']) : '';
     $priority       = isset($_POST['priority']) ? (string)$_POST['priority'] : 'Willing to Wait';
@@ -440,8 +604,8 @@ if (isset($_POST['action']) && in_array($_POST['action'], ['submit_bicutan_reque
 
     for ($i = 0, $n = count($quantities); $i < $n; $i++) {
         $qty    = (int)($quantities[$i] ?? 0);
-        $r_type = (string)($req_types[$i] ?? 'STANDARD');
-        $c_of   = trim((string)($_SESSION['name'] ?? 'Bicutan Hub User'));
+        $r_type = strtoupper(trim((string)($req_types[$i] ?? 'STANDARD')));
+        $c_of   = trim((string)($_SESSION['name'] ?? $_SESSION['username'] ?? 'Bicutan Hub User'));
 
         if ($qty <= 0) {
             header('Location: ?tab=create&msg=invalid_qty');
@@ -528,14 +692,14 @@ if (isset($_POST['action']) && in_array($_POST['action'], ['submit_bicutan_reque
         for ($i = 0, $n = count($quantities); $i < $n; $i++) {
             $r_type = strtoupper(trim((string)($req_types[$i] ?? 'STANDARD')));
             $qty    = (int)$quantities[$i];
-            $c_of   = trim((string)($_SESSION['name'] ?? 'Bicutan Hub User'));
+            $c_of   = trim((string)($_SESSION['name'] ?? $_SESSION['username'] ?? 'Bicutan Hub User'));
             $iid    = ($r_type === 'STANDARD') ? (int)($item_ids[$i] ?? 0) : 0;
             $label  = ($r_type === 'STANDARD')
                 ? ($itemNameLookup[$iid] ?? "Item #{$iid}")
                 : trim((string)($paper_names[$i] ?? 'Special Cut'));
 
             $stmt->execute([
-                ':item_id'          => ($r_type === 'STANDARD') ? $iid : null,
+                ':item_id'          => ($r_type === 'STANDARD' && $iid > 0) ? $iid : null,
                 ':requested_by'     => $requested_by,
                 ':company_id'       => $company_id > 0 ? $company_id : null,
                 ':branch_id'        => $bicutanBranchId,
@@ -559,20 +723,31 @@ if (isset($_POST['action']) && in_array($_POST['action'], ['submit_bicutan_reque
                 $getLastReqStmt->execute([':bref' => $batch_ref]);
                 $newReqId = (int)($getLastReqStmt->fetchColumn() ?: 0);
             }
+
+            if ($r_type === 'STANDARD' && $iid > 0 && function_exists('deductItemStockSafely')) {
+                deductItemStockSafely($pdo, $iid, $qty);
+            }
             $success_count++;
 
-            notifyOrderRequestStakeholders(
-                $pdo,
-                (int)$bicutanBranchId,
-                'Bicutan',
-                $label,
-                $qty,
-                $newReqId,
-                $batch_ref,
-                $iid > 0 ? $iid : null
-            );
-
             if ($r_type === 'STANDARD' && $iid > 0) {
+                // Deduct available Bicutan stock immediately so inventory updates on order creation
+                deductItemStockSafely($pdo, $iid, $qty);
+            }
+
+            if (function_exists('notifyOrderRequestStakeholders')) {
+                notifyOrderRequestStakeholders(
+                    $pdo,
+                    (int)$bicutanBranchId,
+                    'Bicutan',
+                    $label,
+                    $qty,
+                    $newReqId,
+                    $batch_ref,
+                    $iid > 0 ? $iid : null
+                );
+            }
+
+            if ($r_type === 'STANDARD' && $iid > 0 && function_exists('processShortfallAndAutoTransfer')) {
                 $shortInfo = processShortfallAndAutoTransfer(
                     $pdo,
                     (int)$bicutanBranchId,
@@ -587,14 +762,13 @@ if (isset($_POST['action']) && in_array($_POST['action'], ['submit_bicutan_reque
                     $c_of
                 );
 
-                if ($shortInfo['is_short']) {
-                    $policyText = (($shortInfo['policy'] ?? '') === 'bicutan_only')
-                        ? 'Bookpaper/Carbonless rule: Bicutan branch only.'
-                        : 'Copypaper/General rule: any other branch.';
-                    if (!empty($shortInfo['donor_branches'])) {
-                        $shortageWarnings[] = "{$label}: Bicutan stock is {$shortInfo['local_qty']} (short by {$shortInfo['shortfall']}). Order proceeded, and replenishment requests were sent to " . implode(', ', $shortInfo['donor_branches']) . ". ({$policyText})";
+                if (!empty($shortInfo['is_short'])) {
+                    if (($shortInfo['policy'] ?? '') === 'bicutan_production') {
+                        $shortageWarnings[] = "{$label}: Bicutan stock was {$shortInfo['local_qty']} (short by {$shortInfo['shortfall']}). Order proceeded; remaining {$shortInfo['production_qty']} unit(s) tagged For Production in Bicutan.";
+                    } elseif (!empty($shortInfo['donor_branches'])) {
+                        $shortageWarnings[] = "{$label}: Bicutan stock was {$shortInfo['local_qty']} (short by {$shortInfo['shortfall']}). Order proceeded, and stock requests were sent to " . implode(', ', $shortInfo['donor_branches']) . ".";
                     } else {
-                        $shortageWarnings[] = "{$label}: Bicutan stock is {$shortInfo['local_qty']} (short by {$shortInfo['shortfall']}). Order proceeded, but no eligible branch currently has extra stock above safety threshold. ({$policyText})";
+                        $shortageWarnings[] = "{$label}: Bicutan stock was {$shortInfo['local_qty']} (short by {$shortInfo['shortfall']}). Order proceeded, but no other branch currently has surplus stock above safety threshold.";
                     }
                 }
             }
@@ -667,6 +841,10 @@ $invStmt->bindValue(':limit', $limit, PDO::PARAM_INT);
 $invStmt->execute();
 $branch_inventory = $invStmt->fetchAll();
 
+$bicutanOwnCountStmt = $pdo->prepare('SELECT COUNT(*) FROM dbo.items WHERE branch_id = :bid');
+$bicutanOwnCountStmt->execute([':bid' => $bicutanBranchId]);
+$bicutanOwnItemCount = (int)$bicutanOwnCountStmt->fetchColumn();
+
 $compSearch = trim((string)($_GET['c_search'] ?? ''));
 $compPage   = max(1, (int)($_GET['p_comp'] ?? 1));
 $compLimit  = 15;
@@ -701,8 +879,12 @@ $compStmt->bindValue(':limit', $compLimit, PDO::PARAM_INT);
 $compStmt->execute();
 $paged_companies = $compStmt->fetchAll();
 
+// =========================================================
+// QUEUES TAB DATA (INCLUDES BICUTAN ORDERS & LOCKED/INCOMING REQUESTS)
+// =========================================================
 $queues_data = [];
 if ($tab === 'queues') {
+    $activeBranchId = isset($makatiBranchId) ? (int)$makatiBranchId : (int)$bicutanBranchId;
     $qStmt = $pdo->prepare(
         "SELECT r.*, c.company_name, sb.name AS source_branch_name,
                 COALESCE(i.item_name, r.paper_item_name, 'Special Cut') AS item_name,
@@ -711,11 +893,39 @@ if ($tab === 'queues') {
          LEFT JOIN dbo.companies c ON r.company_id = c.id
          LEFT JOIN dbo.branches sb ON r.source_branch_id = sb.id
          LEFT JOIN dbo.items i ON r.item_id = i.id
-         WHERE r.status = 'Pending' AND (r.branch_id = :bid OR r.branch_id IS NULL)
-         ORDER BY CASE r.priority WHEN 'Rush' THEN 1 WHEN '2-3 Days' THEN 2 WHEN 'Willing to Wait' THEN 3 ELSE 4 END ASC, r.created_at ASC"
+         WHERE COALESCE(r.request_type, '') <> 'FOR_PRODUCTION'
+           AND (
+               r.branch_id = :bid
+               OR r.source_branch_id = :sbid
+               OR (r.is_locked = 1 AND r.accepted_by_branch_id = :abid)
+           )
+         ORDER BY CASE r.priority WHEN 'Rush' THEN 1 WHEN '2-3 Days' THEN 2 WHEN 'Willing to Wait' THEN 3 ELSE 4 END ASC, r.id DESC"
     );
-    $qStmt->execute([':bid' => $bicutanBranchId]);
-    $queues_data = $qStmt->fetchAll();
+    $qStmt->execute([
+        ':bid'  => $activeBranchId,
+        ':sbid' => $activeBranchId,
+        ':abid' => $activeBranchId,
+    ]);
+    $queues_data = $qStmt->fetchAll(PDO::FETCH_ASSOC);
+}
+
+// =========================================================
+// FOR PRODUCTION TAB DATA
+// =========================================================
+$production_data = [];
+if ($tab === 'production') {
+    $production_data = $pdo->query(
+        "SELECT r.*, c.company_name, sb.name AS source_branch_name, b.name AS prod_branch_name,
+                COALESCE(i.item_name, r.paper_item_name, 'Paper Item') AS item_name,
+                COALESCE(i.sku, 'PROD') AS sku
+         FROM dbo.stock_requests r
+         LEFT JOIN dbo.companies c ON r.company_id = c.id
+         LEFT JOIN dbo.branches sb ON r.source_branch_id = sb.id
+         LEFT JOIN dbo.branches b ON r.branch_id = b.id
+         LEFT JOIN dbo.items i ON r.item_id = i.id
+         WHERE r.request_type = 'FOR_PRODUCTION' OR r.production_status IN ('For Production', 'Ready for Delivery')
+         ORDER BY r.created_at DESC"
+    )->fetchAll();
 }
 
 $q_company = (string)($_GET['q_company'] ?? ($_GET['view_company'] ?? ''));
@@ -815,8 +1025,10 @@ if ($tab === 'history') {
     $query_results = $stmt->fetchAll();
 }
 
-$branchNotifications   = getBranchNotifications($pdo, (int)$bicutanBranchId, $currentUserId);
-$unseenNotifCount      = countUnseenNotifications($branchNotifications);
-$pendingReplenishments = getPendingReplenishmentsForSourceBranch($pdo, (int)$bicutanBranchId);
-$flashWarnings         = $_SESSION['flash_shortage_warnings'] ?? [];
+$branchNotifications     = getBranchNotifications($pdo, (int)$bicutanBranchId, $currentUserId);
+$productionNotifications = getBranchNotifications($pdo, (int)$bicutanBranchId, $currentUserId, 'PRODUCTION');
+$otherBranchStockNotifs  = getBranchNotifications($pdo, (int)$bicutanBranchId, $currentUserId, 'OTHER_BRANCH_STOCK');
+$unseenNotifCount        = countUnseenNotifications($branchNotifications);
+$pendingReplenishments   = getPendingReplenishmentsForSourceBranch($pdo, (int)$bicutanBranchId);
+$flashWarnings           = $_SESSION['flash_shortage_warnings'] ?? [];
 unset($_SESSION['flash_shortage_warnings']);

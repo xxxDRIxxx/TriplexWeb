@@ -49,6 +49,7 @@ require_once __DIR__ . '/bicutan_backend.php';
     <ul class="sidebar-menu">
         <li class="<?php echo $tab === 'create' ? 'active' : ''; ?>"><a href="?tab=create"><i class="fa-solid fa-cart-plus"></i> Create Request</a></li>
         <li class="<?php echo $tab === 'queues' ? 'active' : ''; ?>"><a href="?tab=queues"><i class="fa-solid fa-hourglass-half"></i> Queues</a></li>
+        <li class="<?php echo $tab === 'production' ? 'active' : ''; ?>"><a href="?tab=production"><i class="fa-solid fa-industry"></i> For Production</a></li>
         <li class="<?php echo $tab === 'inventory' ? 'active' : ''; ?>"><a href="?tab=inventory"><i class="fa-solid fa-warehouse"></i> Inventory</a></li>
         <li class="<?php echo $tab === 'companies' ? 'active' : ''; ?>"><a href="?tab=companies"><i class="fa-solid fa-building"></i> Companies &amp; Customers</a></li>
         <li class="<?php echo $tab === 'tracking' ? 'active' : ''; ?>"><a href="?tab=tracking"><i class="fa-solid fa-truck-fast"></i> Tracking &amp; Receiving</a></li>
@@ -65,7 +66,7 @@ require_once __DIR__ . '/bicutan_backend.php';
             <i class="fa-solid fa-user-circle text-info fs-5"></i>
             <div style="line-height: 1.2;">
                 <span class="d-block text-white fw-bold"><?php echo htmlspecialchars((string)($_SESSION['name'] ?? 'Bicutan User')); ?></span>
-                <span style="font-size: 0.72rem; color: #94a3b8;">Bicutan Hub</span>
+                <span style="font-size: 0.72rem; color: #94a3b8;">Bicutan Hub (30s Timeout)</span>
             </div>
         </li>
         <li><a href="logout.php" class="text-danger"><i class="fa-solid fa-right-from-bracket"></i> Logout</a></li>
@@ -75,9 +76,12 @@ require_once __DIR__ . '/bicutan_backend.php';
 <div class="main-content">
 
     <div class="d-flex justify-content-between align-items-center mb-3 pb-2 border-bottom no-print">
-        <a href="../index.php" class="btn btn-outline-secondary btn-sm">
-            <i class="fa-solid fa-arrow-left me-1"></i> Back to Dashboard
-        </a>
+        <div class="d-flex align-items-center gap-2">
+            <a href="../index.php" class="btn btn-outline-secondary btn-sm">
+                <i class="fa-solid fa-arrow-left me-1"></i> Back to Dashboard
+            </a>
+            <span class="badge bg-dark text-info">Bicutan Session Timeout: <span id="bicutanTimerBadge">30</span>s</span>
+        </div>
 
         <div class="dropdown">
             <button class="btn btn-outline-primary btn-sm position-relative" type="button" id="bicutanNotifBtn" data-bs-toggle="dropdown" aria-expanded="false">
@@ -86,48 +90,83 @@ require_once __DIR__ . '/bicutan_backend.php';
                     <span class="badge bg-danger ms-1"><?php echo $unseenNotifCount; ?></span>
                 <?php endif; ?>
             </button>
-            <ul class="dropdown-menu dropdown-menu-end shadow p-2" aria-labelledby="bicutanNotifBtn" style="width:390px;max-height:440px;overflow-y:auto;">
+            <ul class="dropdown-menu dropdown-menu-end shadow p-2" aria-labelledby="bicutanNotifBtn" style="width:430px;max-height:500px;overflow-y:auto;">
                 <li class="d-flex justify-content-between align-items-center px-2 py-1 bg-light border-bottom fw-bold small mb-2">
                     <span>Bicutan Notifications (<?php echo count($branchNotifications); ?>)</span>
                     <?php if ($unseenNotifCount > 0): ?>
                         <form method="POST" class="m-0">
+                            <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
                             <input type="hidden" name="action" value="mark_all_seen">
                             <button type="submit" class="btn btn-link btn-sm p-0 text-decoration-none">Mark all seen</button>
                         </form>
                     <?php endif; ?>
                 </li>
-                <?php if (empty($branchNotifications)): ?>
-                    <li class="px-3 py-3 text-center text-muted small">No notifications yet.</li>
-                <?php else: ?>
-                    <?php foreach ($branchNotifications as $bn): ?>
-                        <?php $isSeen = !empty($bn['is_seen']) || !empty($bn['is_read']); ?>
-                        <li class="px-3 py-2 mb-2 rounded border small <?php echo $isSeen ? 'notif-seen' : 'notif-unseen'; ?>">
-                            <div class="d-flex justify-content-between align-items-start gap-2">
-                                <div>
-                                    <span class="badge <?php echo $bn['notif_type'] === 'LOW_STOCK' ? 'bg-danger' : 'bg-warning text-dark'; ?>"><?php echo htmlspecialchars((string)$bn['notif_type']); ?></span>
-                                    <strong class="ms-1"><?php echo htmlspecialchars((string)$bn['title']); ?></strong>
-                                    <div class="mt-1"><?php echo htmlspecialchars((string)$bn['message']); ?></div>
-                                </div>
-                                <?php if (!$isSeen): ?>
-                                    <form method="POST" class="m-0">
-                                        <input type="hidden" name="action" value="mark_seen">
-                                        <input type="hidden" name="notif_id" value="<?php echo (int)$bn['id']; ?>">
-                                        <button type="submit" class="btn btn-sm btn-outline-primary py-0 px-2" style="font-size:0.72rem;" title="Mark as seen">Seen</button>
-                                    </form>
-                                <?php else: ?>
-                                    <span class="badge bg-secondary-subtle text-secondary" style="font-size:0.7rem;">Seen</span>
-                                <?php endif; ?>
+
+                <li class="px-2 py-1 bg-warning bg-opacity-25 rounded small fw-bold mb-1">
+                    <i class="fa-solid fa-industry me-1"></i> For Production Notifications (<?php echo count($productionNotifications); ?>)
+                </li>
+                <?php foreach ($productionNotifications as $pn): ?>
+                    <?php $isSeen = !empty($pn['is_seen']) || !empty($pn['is_read']); ?>
+                    <li class="px-2 py-2 mb-2 rounded border small <?php echo $isSeen ? 'notif-seen' : 'notif-unseen'; ?>">
+                        <div class="d-flex justify-content-between align-items-start gap-2">
+                            <div>
+                                <span class="badge bg-warning text-dark">FOR PRODUCTION</span>
+                                <strong class="ms-1"><?php echo htmlspecialchars((string)$pn['title']); ?></strong>
+                                <div class="mt-1"><?php echo htmlspecialchars((string)$pn['message']); ?></div>
                             </div>
-                        </li>
-                    <?php endforeach; ?>
-                <?php endif; ?>
+                            <?php if (!$isSeen): ?>
+                                <form method="POST" class="m-0">
+                                    <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
+                                    <input type="hidden" name="action" value="mark_seen">
+                                    <input type="hidden" name="notif_id" value="<?php echo (int)$pn['id']; ?>">
+                                    <button type="submit" class="btn btn-sm btn-outline-primary py-0 px-2" style="font-size:0.7rem;" title="Mark as seen">Seen</button>
+                                </form>
+                            <?php else: ?>
+                                <span class="badge bg-secondary-subtle text-secondary" style="font-size:0.7rem;">Seen</span>
+                            <?php endif; ?>
+                        </div>
+                    </li>
+                <?php endforeach; ?>
+
+                <li class="px-2 py-1 bg-info bg-opacity-25 rounded small fw-bold mb-1 mt-2">
+                    <i class="fa-solid fa-code-branch me-1"></i> Other-Branch Stock &amp; Threshold Notifications (<?php echo count($otherBranchStockNotifs); ?>)
+                </li>
+                <?php foreach ($otherBranchStockNotifs as $on): ?>
+                    <?php $isSeen = !empty($on['is_seen']) || !empty($on['is_read']); ?>
+                    <li class="px-2 py-2 mb-2 rounded border small <?php echo $isSeen ? 'notif-seen' : 'notif-unseen'; ?>">
+                        <div class="d-flex justify-content-between align-items-start gap-2">
+                            <div>
+                                <span class="badge bg-info text-dark"><?php echo htmlspecialchars((string)$on['notif_type']); ?></span>
+                                <strong class="ms-1"><?php echo htmlspecialchars((string)$on['title']); ?></strong>
+                                <div class="mt-1"><?php echo htmlspecialchars((string)$on['message']); ?></div>
+                            </div>
+                            <?php if (!$isSeen): ?>
+                                <form method="POST" class="m-0">
+                                    <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
+                                    <input type="hidden" name="action" value="mark_seen">
+                                    <input type="hidden" name="notif_id" value="<?php echo (int)$on['id']; ?>">
+                                    <button type="submit" class="btn btn-sm btn-outline-primary py-0 px-2" style="font-size:0.7rem;" title="Mark as seen">Seen</button>
+                                </form>
+                            <?php else: ?>
+                                <span class="badge bg-secondary-subtle text-secondary" style="font-size:0.7rem;">Seen</span>
+                            <?php endif; ?>
+                        </div>
+                    </li>
+                <?php endforeach; ?>
             </ul>
         </div>
     </div>
 
+    <?php if (!empty($_SESSION['last_manual_request_msg'])): ?>
+        <div class="alert alert-info alert-dismissible fade show py-2 px-3 small mb-3 no-print">
+            <?php echo htmlspecialchars((string)$_SESSION['last_manual_request_msg']); unset($_SESSION['last_manual_request_msg']); ?>
+            <button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button>
+        </div>
+    <?php endif; ?>
+
     <?php if (!empty($flashWarnings)): ?>
         <div class="alert alert-warning border-warning shadow-sm mb-3 no-print">
-            <div class="fw-bold mb-1"><i class="fa-solid fa-triangle-exclamation text-warning me-1"></i> Insufficient Local Inventory — Replenishment Request Sent</div>
+            <div class="fw-bold mb-1"><i class="fa-solid fa-triangle-exclamation text-warning me-1"></i> Insufficient Local Inventory — Routing Notice</div>
             <ul class="mb-0 small">
                 <?php foreach ($flashWarnings as $fw): ?>
                     <li><?php echo htmlspecialchars($fw); ?></li>
@@ -138,11 +177,14 @@ require_once __DIR__ . '/bicutan_backend.php';
 
     <?php if (!empty($pendingReplenishments)): ?>
         <div class="alert alert-info border-info shadow-sm mb-3 py-2 px-3 small no-print">
-            <strong><i class="fa-solid fa-clock-rotate-left me-1"></i> Pending Replenishment from Other Branches:</strong>
+            <strong><i class="fa-solid fa-clock-rotate-left me-1"></i> Cross-Branch Stock Requests:</strong>
             <?php
             $replLabels = [];
             foreach ($pendingReplenishments as $pr) {
-                $replLabels[] = htmlspecialchars((string)$pr['item_name']) . ' (' . (int)$pr['quantity'] . ' units — pending from ' . htmlspecialchars((string)($pr['fulfilling_branch_name'] ?? 'Other Branch')) . ')';
+                $lockTag = !empty($pr['is_locked'])
+                    ? ' [Accepted by ' . htmlspecialchars((string)($pr['accepted_by_branch_name'] ?? 'Branch')) . ' — Locked]'
+                    : ' [Pending Acceptance]';
+                $replLabels[] = htmlspecialchars((string)$pr['item_name']) . ' (' . (int)$pr['quantity'] . ' units)' . $lockTag;
             }
             echo implode(' • ', $replLabels);
             ?>
@@ -150,7 +192,21 @@ require_once __DIR__ . '/bicutan_backend.php';
     <?php endif; ?>
 
     <?php if ($msg === 'success_request'): ?>
-        <div class="alert alert-success alert-dismissible fade show py-2 px-3 small mb-3 no-print">Request successfully logged and consolidated!<button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button></div>
+        <div class="alert alert-success alert-dismissible fade show py-2 px-3 small mb-3 no-print">Request successfully logged, inventory updated, and routed!<button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button></div>
+    <?php elseif ($msg === 'production_ready'): ?>
+        <div class="alert alert-success alert-dismissible fade show py-2 px-3 small mb-3 no-print">Production item tagged as <strong>Done &amp; Ready for Delivery</strong>!<button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button></div>
+    <?php elseif ($msg === 'stock_updated'): ?>
+        <div class="alert alert-success alert-dismissible fade show py-2 px-3 small mb-3 no-print">Inventory stock updated!<button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button></div>
+    <?php elseif ($msg === 'error_request'): ?>
+        <div class="alert alert-danger alert-dismissible fade show py-2 px-3 small mb-3 no-print">
+            <strong>Request Error:</strong> <?php echo htmlspecialchars((string)($_SESSION['last_request_error'] ?? 'Could not submit request.')); ?>
+            <?php unset($_SESSION['last_request_error']); ?>
+            <button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button>
+        </div>
+    <?php elseif ($msg === 'error_locked_to_branch'): ?>
+        <div class="alert alert-danger alert-dismissible fade show py-2 px-3 small mb-3 no-print">This request is already accepted and locked to a branch. Only an Admin can change it.<button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button></div>
+    <?php elseif ($msg === 'request_unlocked'): ?>
+        <div class="alert alert-success alert-dismissible fade show py-2 px-3 small mb-3 no-print">Admin unlocked and updated the branch assignment.<button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button></div>
     <?php elseif ($msg === 'company_added'): ?>
         <div class="alert alert-success alert-dismissible fade show py-2 px-3 small mb-3 no-print">Company / Customer added successfully!<button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button></div>
     <?php elseif ($msg === 'company_exists'): ?>
@@ -162,11 +218,15 @@ require_once __DIR__ . '/bicutan_backend.php';
     <?php elseif ($msg === 'shipping_accepted'): ?>
         <div class="alert alert-success alert-dismissible fade show py-2 px-3 small mb-3 no-print">Shipment successfully received and stored with Manifesting Code!<button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button></div>
     <?php elseif ($msg === 'request_approved'): ?>
-        <div class="alert alert-success alert-dismissible fade show py-2 px-3 small mb-3 no-print">Request approved and stock updated.<button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button></div>
+        <div class="alert alert-success alert-dismissible fade show py-2 px-3 small mb-3 no-print">Request accepted and locked to branch.<button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button></div>
     <?php elseif ($msg === 'request_rejected'): ?>
         <div class="alert alert-warning alert-dismissible fade show py-2 px-3 small mb-3 no-print">Request rejected with recorded reason.<button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button></div>
     <?php elseif ($msg !== ''): ?>
-        <div class="alert alert-warning alert-dismissible fade show py-2 px-3 small mb-3 no-print">Notice: <?php echo htmlspecialchars($msg); ?><?php if (!empty($_SESSION['import_error_detail'])): ?> — <?php echo htmlspecialchars((string)$_SESSION['import_error_detail']); unset($_SESSION['import_error_detail']); ?><?php endif; ?><button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button></div>
+        <div class="alert alert-warning alert-dismissible fade show py-2 px-3 small mb-3 no-print">
+            Notice: <?php echo htmlspecialchars($msg); ?>
+            <?php if (!empty($_SESSION['import_error_detail'])): ?> — <?php echo htmlspecialchars((string)$_SESSION['import_error_detail']); unset($_SESSION['import_error_detail']); ?><?php endif; ?>
+            <button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button>
+        </div>
     <?php endif; ?>
 
     <?php if ($tab === 'create'): ?>
@@ -216,7 +276,7 @@ require_once __DIR__ . '/bicutan_backend.php';
                 <hr class="text-muted my-3">
 
                 <div class="d-flex justify-content-between align-items-center mb-2">
-                    <label class="form-label mb-0 fw-semibold">Items to Request</label>
+                    <label class="form-label mb-0 fw-semibold">Items to Request (Bicutan Inventory)</label>
                     <div class="dropdown">
                         <input type="hidden" name="global_marking" id="global_marking_input" value="" required>
                         <button class="btn btn-sm btn-outline-primary dropdown-toggle fw-semibold" type="button" id="markingDropdownBtn" data-bs-toggle="dropdown" aria-expanded="false">
@@ -248,7 +308,7 @@ require_once __DIR__ . '/bicutan_backend.php';
                             <div class="col-md-4 standard-fields">
                                 <label class="text-muted" style="font-size:0.75rem;">Item Name <span class="text-danger">*</span></label>
                                 <select name="item_ids[]" class="form-select" required>
-                                    <option value="" disabled selected>-- Select Item --</option>
+                                    <option value="" disabled selected>-- Select Bicutan Item --</option>
                                     <?php foreach ($items as $i): ?>
                                         <option value="<?php echo (int)$i['id']; ?>"><?php echo htmlspecialchars((string)$i['item_name'] . ' (Qty: ' . (int)$i['quantity'] . ')'); ?></option>
                                     <?php endforeach; ?>
@@ -292,22 +352,75 @@ require_once __DIR__ . '/bicutan_backend.php';
             </form>
         </div>
 
-    <?php elseif ($tab === 'queues'): ?>
-        <h2 class="fw-bold"><i class="fa-solid fa-hourglass-half text-primary"></i> Pending Queues</h2>
+    <?php elseif ($tab === 'production'): ?>
+        <h2 class="fw-bold"><i class="fa-solid fa-industry text-primary"></i> For Production (Bookpaper &amp; Carbonless — Bicutan)</h2>
         <div class="card p-4">
             <div class="table-responsive">
                 <table class="table table-hover align-middle mb-0">
-                    <thead><tr><th>Req ID</th><th>Type</th><th>Company / Source</th><th>Requested Item &amp; Details</th><th>Marking</th><th>c/o Person</th><th>Qty</th><th>Actions</th></tr></thead>
+                    <thead><tr><th>Prod ID</th><th>Batch Ref</th><th>Requesting Branch</th><th>Item</th><th>Qty For Production</th><th>Status</th><th>Action</th></tr></thead>
+                    <tbody>
+                        <?php if (empty($production_data)): ?>
+                            <tr><td colspan="7" class="text-center text-muted py-4">No Bookpaper or Carbonless shortfall items currently For Production.</td></tr>
+                        <?php else: ?>
+                            <?php foreach ($production_data as $pd): ?>
+                                <?php $isReady = (($pd['production_status'] ?? '') === 'Ready for Delivery') || (($pd['status'] ?? '') === 'Ready for Delivery'); ?>
+                                <tr>
+                                    <td><code>#PRD-<?php echo (int)$pd['id']; ?></code></td>
+                                    <td><span class="bic-badge"><?php echo htmlspecialchars((string)($pd['batch_reference'] ?? 'N/A')); ?></span></td>
+                                    <td><strong><?php echo htmlspecialchars((string)($pd['source_branch_name'] ?? 'Bicutan')); ?></strong></td>
+                                    <td><strong><?php echo htmlspecialchars((string)$pd['item_name']); ?></strong></td>
+                                    <td><strong><?php echo number_format((float)($pd['quantity'] ?? 0)); ?></strong></td>
+                                    <td>
+                                        <?php if ($isReady): ?>
+                                            <span class="badge bg-success"><i class="fa-solid fa-check me-1"></i> Done — Ready for Delivery</span>
+                                        <?php else: ?>
+                                            <span class="badge bg-warning text-dark">For Production (Bicutan)</span>
+                                        <?php endif; ?>
+                                    </td>
+                                    <td>
+                                        <?php if (!$isReady): ?>
+                                            <form method="POST" class="m-0">
+                                                <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
+                                                <input type="hidden" name="action" value="mark_ready_for_delivery">
+                                                <input type="hidden" name="prod_req_id" value="<?php echo (int)$pd['id']; ?>">
+                                                <button type="submit" class="btn btn-sm btn-success fw-semibold">
+                                                    <i class="fa-solid fa-check-circle me-1"></i> Done — Ready for Delivery
+                                                </button>
+                                            </form>
+                                        <?php else: ?>
+                                            <span class="badge-success-soft">Ready for Delivery</span>
+                                        <?php endif; ?>
+                                    </td>
+                                </tr>
+                            <?php endforeach; ?>
+                        <?php endif; ?>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+    <?php elseif ($tab === 'queues'): ?>
+        <h2 class="fw-bold"><i class="fa-solid fa-hourglass-half text-primary"></i> Pending &amp; Locked Queues</h2>
+        <div class="card p-4">
+            <div class="table-responsive">
+                <table class="table table-hover align-middle mb-0">
+                    <thead><tr><th>Req ID</th><th>Type</th><th>Company / Source</th><th>Requested Item &amp; Details</th><th>Marking</th><th>c/o Person</th><th>Qty</th><th>Status / Lock</th><th>Actions</th></tr></thead>
                     <tbody>
                         <?php if (empty($queues_data)): ?>
-                            <tr><td colspan="8" class="text-center text-muted py-4">No pending requests in the queue.</td></tr>
+                            <tr><td colspan="9" class="text-center text-muted py-4">No requests in the queue.</td></tr>
                         <?php else: ?>
                             <?php foreach ($queues_data as $q): ?>
+                                <?php
+                                $isLocked = !empty($q['is_locked']);
+                                $accBranch = (string)($q['accepted_by_branch_name'] ?? '');
+                                $accBid = (int)($q['accepted_by_branch_id'] ?? 0);
+                                $canActHere = canAcceptOrRejectBranchStock() && (!$isLocked || $accBid === (int)$bicutanBranchId || isAdminOnlyRole());
+                                ?>
                                 <tr>
                                     <td><code>#<?php echo (int)$q['id']; ?></code></td>
                                     <td>
-                                        <?php if (($q['request_type'] ?? '') === 'AUTO_TRANSFER'): ?>
-                                            <span class="badge bg-warning text-dark">Auto-Transfer</span>
+                                        <?php if (in_array((string)($q['request_type'] ?? ''), ['AUTO_TRANSFER', 'MANUAL_TRANSFER'], true)): ?>
+                                            <span class="badge bg-warning text-dark"><?php echo htmlspecialchars((string)$q['request_type']); ?></span>
                                         <?php elseif (($q['request_type'] ?? '') === 'SPECIAL'): ?>
                                             <span class="badge-special">SPECIAL</span>
                                         <?php else: ?>
@@ -327,20 +440,41 @@ require_once __DIR__ . '/bicutan_backend.php';
                                     <td><?php echo !empty($q['care_of']) ? "<span class='badge-co'>c/o " . htmlspecialchars((string)$q['care_of']) . '</span>' : '-'; ?></td>
                                     <td><strong><?php echo number_format((float)($q['quantity'] ?? 0)); ?></strong></td>
                                     <td>
-                                        <?php if (canApproveOrRejectQueues()): ?>
+                                        <?php if ($isLocked && $accBranch !== ''): ?>
+                                            <span class="badge bg-success"><i class="fa-solid fa-lock me-1"></i> Accepted by <?php echo htmlspecialchars($accBranch); ?></span>
+                                        <?php else: ?>
+                                            <span class="badge bg-secondary"><?php echo htmlspecialchars((string)($q['status'] ?? 'Pending')); ?></span>
+                                        <?php endif; ?>
+                                    </td>
+                                    <td>
+                                        <?php if ($canActHere && (string)$q['status'] === 'Pending'): ?>
                                             <form method="POST" class="d-inline">
+                                                <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
                                                 <input type="hidden" name="action" value="approve_request">
                                                 <input type="hidden" name="req_id" value="<?php echo (int)$q['id']; ?>">
-                                                <button type="submit" class="btn btn-sm btn-success">Approve</button>
+                                                <button type="submit" class="btn btn-sm btn-success">Accept &amp; Lock</button>
                                             </form>
                                             <form method="POST" class="d-inline-flex gap-1 align-items-center">
+                                                <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
                                                 <input type="hidden" name="action" value="reject_request">
                                                 <input type="hidden" name="req_id" value="<?php echo (int)$q['id']; ?>">
-                                                <input type="text" name="rejection_reason" class="form-control form-control-sm" placeholder="Reason..." required style="width:130px;">
+                                                <input type="text" name="rejection_reason" class="form-control form-control-sm" placeholder="Reason..." required style="width:120px;">
                                                 <button type="submit" class="btn btn-sm btn-danger">Reject</button>
                                             </form>
+                                        <?php elseif (isAdminOnlyRole()): ?>
+                                            <form method="POST" class="d-inline-flex gap-1 align-items-center">
+                                                <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
+                                                <input type="hidden" name="action" value="admin_unlock_request">
+                                                <input type="hidden" name="req_id" value="<?php echo (int)$q['id']; ?>">
+                                                <select name="override_branch_id" class="form-select form-select-sm" style="width:125px;">
+                                                    <?php foreach ($allBranchesList as $ab): ?>
+                                                        <option value="<?php echo (int)$ab['id']; ?>"><?php echo htmlspecialchars((string)$ab['name']); ?></option>
+                                                    <?php endforeach; ?>
+                                                </select>
+                                                <button type="submit" class="btn btn-sm btn-warning text-dark">Admin Override</button>
+                                            </form>
                                         <?php else: ?>
-                                            <span class="badge-warning-soft">Pending Approval</span>
+                                            <span class="badge-warning-soft"><?php echo $isLocked ? 'Locked to Branch' : 'Pending (Ops/Log/Admin)'; ?></span>
                                         <?php endif; ?>
                                     </td>
                                 </tr>
@@ -399,17 +533,19 @@ require_once __DIR__ . '/bicutan_backend.php';
                             <th class="text-center">On-Hand Qty</th>
                             <th class="text-center">Threshold</th>
                             <th>Adjust Stock</th>
+                            <th>Request From Other Branches</th>
                         </tr>
                     </thead>
                     <tbody>
                         <?php if (empty($branch_inventory)): ?>
-                            <tr><td colspan="7" class="text-center text-muted py-4">No inventory items found. Use Single Add or Import Excel above.</td></tr>
+                            <tr><td colspan="8" class="text-center text-muted py-4">No inventory items found. Use Single Add or Import Excel above.</td></tr>
                         <?php else: ?>
                             <?php foreach ($branch_inventory as $inv): ?>
                                 <?php
                                 $qtyVal  = (int)($inv['quantity'] ?? 0);
                                 $thresh  = (int)($inv['safety_stock'] ?? 15);
                                 $isBelow = $qtyVal < $thresh;
+                                $isProdItem = (getItemReplenishmentPolicy((string)$inv['item_name']) === 'bicutan_production');
                                 ?>
                                 <tr>
                                     <td><code><?php echo htmlspecialchars((string)($inv['external_item_id'] ?? $inv['id'])); ?></code></td>
@@ -423,11 +559,27 @@ require_once __DIR__ . '/bicutan_backend.php';
                                     <td class="text-center"><?php echo number_format($thresh); ?></td>
                                     <td>
                                         <form method="POST" class="d-inline-flex gap-1">
+                                            <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
                                             <input type="hidden" name="action" value="adjust_item_qty">
                                             <input type="hidden" name="item_id" value="<?php echo (int)$inv['id']; ?>">
                                             <input type="number" name="quantity" class="form-control form-control-sm" style="width:85px;" min="0" value="<?php echo $qtyVal; ?>">
                                             <button type="submit" class="btn btn-sm btn-outline-primary">Save</button>
                                         </form>
+                                    </td>
+                                    <td>
+                                        <?php if ($isBelow && !$isProdItem): ?>
+                                            <form method="POST" class="d-inline-flex gap-1 align-items-center">
+                                                <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
+                                                <input type="hidden" name="action" value="manual_request_other_branches">
+                                                <input type="hidden" name="item_id" value="<?php echo (int)$inv['id']; ?>">
+                                                <input type="number" name="request_qty" class="form-control form-control-sm" style="width:70px;" min="1" value="<?php echo max(1, $thresh - $qtyVal); ?>">
+                                                <button type="submit" class="btn btn-sm btn-outline-info">Request Stock</button>
+                                            </form>
+                                        <?php elseif ($isProdItem): ?>
+                                            <span class="badge bg-warning text-dark">Bicutan Production</span>
+                                        <?php else: ?>
+                                            <span class="text-muted small">-</span>
+                                        <?php endif; ?>
                                     </td>
                                 </tr>
                             <?php endforeach; ?>
@@ -661,7 +813,7 @@ require_once __DIR__ . '/bicutan_backend.php';
              FROM dbo.stock_requests r
              LEFT JOIN dbo.companies c ON r.company_id = c.id
              LEFT JOIN dbo.items i ON r.item_id = i.id
-             WHERE r.status IN ('Approved', 'Shipped', 'Shipping Already Accepted')
+             WHERE r.status IN ('Approved', 'Shipped', 'Shipping Already Accepted', 'Ready for Delivery')
                AND (r.receiving_status IS NULL OR r.receiving_status != 'Manifested')
              ORDER BY CASE r.priority WHEN 'Rush' THEN 1 WHEN '2-3 Days' THEN 2 WHEN 'Willing to Wait' THEN 3 ELSE 4 END ASC, r.updated_at DESC"
         )->fetchAll();
@@ -749,6 +901,7 @@ require_once __DIR__ . '/bicutan_backend.php';
             <div class="modal-dialog modal-dialog-centered">
                 <div class="modal-content">
                     <form method="POST" action="?tab=tracking">
+                        <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
                         <input type="hidden" name="action" value="confirm_receiving">
                         <input type="hidden" name="req_id" id="modal_req_id">
                         <div class="modal-header">
@@ -807,6 +960,7 @@ require_once __DIR__ . '/bicutan_backend.php';
                         <option value="Pending" <?php echo ($q_status === 'Pending') ? 'selected' : ''; ?>>Pending</option>
                         <option value="Approved" <?php echo ($q_status === 'Approved') ? 'selected' : ''; ?>>Approved</option>
                         <option value="Shipped" <?php echo ($q_status === 'Shipped') ? 'selected' : ''; ?>>Shipped</option>
+                        <option value="Ready for Delivery" <?php echo ($q_status === 'Ready for Delivery') ? 'selected' : ''; ?>>Ready for Delivery</option>
                         <option value="Completed" <?php echo ($q_status === 'Completed') ? 'selected' : ''; ?>>Completed</option>
                         <option value="Rejected" <?php echo ($q_status === 'Rejected') ? 'selected' : ''; ?>>Rejected</option>
                     </select>
@@ -876,7 +1030,7 @@ require_once __DIR__ . '/bicutan_backend.php';
                                     <td>
                                         <?php
                                         $qst = (string)($qr['status'] ?? 'Pending');
-                                        if (in_array($qst, ['Approved', 'Shipped', 'Completed'], true)): ?><span class="badge-success-soft"><?php echo htmlspecialchars($qst); ?></span>
+                                        if (in_array($qst, ['Approved', 'Shipped', 'Completed', 'Ready for Delivery'], true)): ?><span class="badge-success-soft"><?php echo htmlspecialchars($qst); ?></span>
                                         <?php elseif ($qst === 'Rejected'): ?><span class="badge-danger-soft"><?php echo htmlspecialchars($qst); ?></span>
                                         <?php else: ?><span class="badge-warning-soft"><?php echo htmlspecialchars($qst); ?></span><?php endif; ?>
                                     </td>
@@ -905,6 +1059,7 @@ require_once __DIR__ . '/bicutan_backend.php';
             <div class="col-md-6">
                 <div class="card p-4 mb-3">
                     <form action="?tab=markings" method="POST">
+                        <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
                         <input type="hidden" name="action" value="add_marking">
                         <label class="form-label">Add New Marking Tag</label>
                         <div class="input-group">
@@ -934,6 +1089,7 @@ require_once __DIR__ . '/bicutan_backend.php';
             <div class="col-md-6">
                 <div class="card p-4 mb-3">
                     <form action="?tab=markings" method="POST">
+                        <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
                         <input type="hidden" name="action" value="add_salesperson">
                         <label class="form-label">Add Salesperson / Account Person</label>
                         <div class="input-group">
@@ -969,6 +1125,7 @@ require_once __DIR__ . '/bicutan_backend.php';
             <div class="modal-dialog modal-dialog-centered">
                 <div class="modal-content">
                     <form action="?tab=markings" method="POST">
+                        <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
                         <input type="hidden" name="action" value="edit_marking">
                         <input type="hidden" name="marking_id" id="edit_marking_id">
                         <div class="modal-header"><h5 class="modal-title fw-bold">Edit Marking Tag</h5><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
@@ -983,6 +1140,7 @@ require_once __DIR__ . '/bicutan_backend.php';
             <div class="modal-dialog modal-dialog-centered">
                 <div class="modal-content">
                     <form action="?tab=markings" method="POST">
+                        <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
                         <input type="hidden" name="action" value="edit_salesperson">
                         <input type="hidden" name="salesperson_id" id="edit_salesperson_id">
                         <div class="modal-header"><h5 class="modal-title fw-bold">Edit Salesperson Name</h5><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
@@ -1116,6 +1274,20 @@ require_once __DIR__ . '/bicutan_backend.php';
         document.getElementById('edit_salesperson_name').value = name;
         new bootstrap.Modal(document.getElementById('editSalesModal')).show();
     }
+
+    // 30-second Bicutan-only countdown that runs out even on Queues and redirects to login
+    let bicutanRemaining = 30;
+    const timerBadge = document.getElementById('bicutanTimerBadge');
+    const bicutanIdleInterval = setInterval(() => {
+        bicutanRemaining = Math.max(0, bicutanRemaining - 1);
+        if (timerBadge) {
+            timerBadge.textContent = String(bicutanRemaining);
+        }
+        if (bicutanRemaining <= 0) {
+            clearInterval(bicutanIdleInterval);
+            window.location.replace('bicutan_login.php?timeout=1');
+        }
+    }, 1000);
 </script>
 </body>
 </html>
