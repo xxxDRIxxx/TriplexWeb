@@ -8,16 +8,32 @@ if (session_status() === PHP_SESSION_NONE) {
 date_default_timezone_set('Asia/Manila');
 
 require_once __DIR__ . '/../config/db.php';
-require_once __DIR__ . '/../includes/portal_helpers.php';
+if (file_exists(__DIR__ . '/../includes/portal_helpers.php')) {
+    require_once __DIR__ . '/../includes/portal_helpers.php';
+}
+
+// If already logged in with a valid Bicutan / Admin session, go straight to bicutan_front.php
+if (!empty($_SESSION['logged_in']) && ($_GET['action'] ?? '') !== 'logout') {
+    $b = strtolower(trim((string)($_SESSION['branch'] ?? '')));
+    $r = strtolower(trim((string)($_SESSION['role'] ?? $_SESSION['role_name'] ?? '')));
+    if (strpos($b, 'bicutan') !== false || in_array($r, ['admin', 'it support', 'it', 'it supp'], true)) {
+        $_SESSION['bicutan_last_activity'] = time();
+        $_SESSION['last_activity'] = time();
+        header('Location: bicutan_front.php');
+        exit;
+    }
+}
 
 $error = '';
 $success = '';
 
 if (isset($_GET['action']) && $_GET['action'] === 'logout') {
-    if (!empty($_SESSION['user_id'])) {
+    if (!empty($_SESSION['user_id']) && function_exists('logSecurityEvent')) {
         try {
             $pdo = getDbConnection();
-            ensureNotificationSchema($pdo);
+            if (function_exists('ensureNotificationSchema')) {
+                ensureNotificationSchema($pdo);
+            }
             logSecurityEvent($pdo, 'LOGOUT', "User '{$_SESSION['username']}' logged out from Bicutan login.");
         } catch (Throwable $e) {
             error_log('Bicutan logout log error: ' . $e->getMessage());
@@ -43,8 +59,8 @@ if (isset($_GET['action']) && $_GET['action'] === 'logout') {
 
 if (isset($_GET['msg']) && $_GET['msg'] === 'logged_out') {
     $success = 'You have been logged out.';
-} elseif (isset($_GET['msg']) && $_GET['msg'] === 'session_timeout') {
-    $error = 'Session expired after 30 seconds of inactivity in Bicutan branch. Please log in again.';
+} elseif ((isset($_GET['msg']) && $_GET['msg'] === 'session_timeout') || (isset($_GET['timeout']) && $_GET['timeout'] === '1')) {
+    $error = 'Session expired due to inactivity in Bicutan branch. Please log in again.';
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -52,7 +68,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     try {
         $pdo = getDbConnection();
-        ensureNotificationSchema($pdo);
+        if (function_exists('ensureNotificationSchema')) {
+            ensureNotificationSchema($pdo);
+        }
     } catch (Throwable $e) {
         error_log('Bicutan login DB error: ' . $e->getMessage());
         $error = 'Database connection unavailable.';
@@ -74,7 +92,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             } else {
                 $hash = password_hash($pass, PASSWORD_DEFAULT);
                 $full = trim($first . ' ' . $last);
-                $bicutanId = getBranchIdByName($pdo, 'Bicutan');
+                $bicutanId = function_exists('getBranchIdByName') ? getBranchIdByName($pdo, 'Bicutan') : 2;
 
                 $hasBranchCol = $pdo->query("SELECT COL_LENGTH('dbo.users', 'branch')")->fetchColumn() !== null;
                 $hasBranchId  = $pdo->query("SELECT COL_LENGTH('dbo.users', 'branch_id')")->fetchColumn() !== null;
@@ -124,7 +142,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $sql = 'INSERT INTO dbo.users (' . implode(', ', $cols) . ') VALUES (' . implode(', ', $vals) . ')';
                 $pdo->prepare($sql)->execute($params);
 
-                logSecurityEvent($pdo, 'USER_REGISTERED', "Self-registered Bicutan user '{$user}' pending approval", null, $user, 'Operations', 'Bicutan');
+                if (function_exists('logSecurityEvent')) {
+                    logSecurityEvent($pdo, 'USER_REGISTERED', "Self-registered Bicutan user '{$user}' pending approval", null, $user, 'Operations', 'Bicutan');
+                }
                 $success = 'Registration submitted! Please wait for IT / Admin approval.';
             }
         }
@@ -146,11 +166,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
         }
 
-        if ($userRow && $approvedOk && password_verify($password, (string)$userRow['password_hash'])) {
+        $storedHash = (string)($userRow['password_hash'] ?? ($userRow['password'] ?? ''));
+        if ($userRow && $approvedOk && $storedHash !== '' && password_verify($password, $storedHash)) {
             session_regenerate_id(true);
             $roleVal = trim((string)($userRow['role_name'] ?? $userRow['role'] ?? 'Operations'));
             $branchVal = trim((string)($userRow['branch'] ?? 'Bicutan'));
             $nameVal = trim((string)($userRow['name'] ?? $userRow['username']));
+            $nowLogin = time();
 
             $_SESSION['logged_in'] = true;
             $_SESSION['user_id']   = (int)$userRow['id'];
@@ -161,32 +183,38 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $_SESSION['branch']    = $branchVal;
             $_SESSION['branch_id'] = isset($userRow['branch_id']) && $userRow['branch_id'] !== null
                 ? (int)$userRow['branch_id']
-                : getBranchIdByName($pdo, $branchVal);
-            $_SESSION['bicutan_last_activity'] = time();
+                : (function_exists('getBranchIdByName') ? getBranchIdByName($pdo, $branchVal) : 2);
+            $_SESSION['bicutan_last_activity'] = $nowLogin;
+            $_SESSION['last_activity'] = $nowLogin;
 
-            logSecurityEvent(
-                $pdo,
-                'LOGIN_SUCCESS',
-                "User '{$username}' signed in via Bicutan portal (30s inactivity timeout active).",
-                (int)$userRow['id'],
-                (string)$userRow['username'],
-                $roleVal,
-                $branchVal
-            );
+            if (function_exists('logSecurityEvent')) {
+                logSecurityEvent(
+                    $pdo,
+                    'LOGIN_SUCCESS',
+                    "User '{$username}' signed in via Bicutan portal.",
+                    (int)$userRow['id'],
+                    (string)$userRow['username'],
+                    $roleVal,
+                    $branchVal
+                );
+            }
 
+            session_write_close();
             header('Location: bicutan_front.php');
             exit;
         }
 
-        logSecurityEvent(
-            $pdo,
-            'LOGIN_FAILED',
-            "Failed login attempt for '{$username}' on Bicutan portal.",
-            null,
-            $username,
-            null,
-            'Bicutan'
-        );
+        if (function_exists('logSecurityEvent')) {
+            logSecurityEvent(
+                $pdo,
+                'LOGIN_FAILED',
+                "Failed login attempt for '{$username}' on Bicutan portal.",
+                null,
+                $username,
+                null,
+                'Bicutan'
+            );
+        }
         $error = 'Invalid username, password, or account is not yet approved.';
     }
 }
@@ -210,8 +238,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     <?php endif; ?>
 
     <div id="loginForm">
-        <p class="text-center text-muted small mb-3">Sign in to access Bicutan inventory &amp; queues (30s timeout)</p>
-        <form method="POST">
+        <p class="text-center text-muted small mb-3">Sign in to access Bicutan inventory &amp; queues</p>
+        <form method="POST" action="bicutan_login.php">
             <input type="hidden" name="form_type" value="login">
             <div class="mb-3">
                 <label class="form-label small fw-semibold">Username</label>
@@ -231,7 +259,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     <div id="registerForm" style="display:none;">
         <p class="text-center text-muted small mb-3">Register a Bicutan account (Needs Approval)</p>
-        <form method="POST">
+        <form method="POST" action="bicutan_login.php">
             <input type="hidden" name="form_type" value="register">
             <div class="row">
                 <div class="col-6 mb-3">

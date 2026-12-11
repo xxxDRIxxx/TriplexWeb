@@ -37,7 +37,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'login
         $pdo = getDbConnection();
         $stmt = $pdo->prepare('SELECT TOP (1) * FROM dbo.users WHERE username = :username');
         $stmt->execute([':username' => $username]);
-        $user = $stmt->fetch();
+        $user = $stmt->fetch(PDO::FETCH_ASSOC);
 
         if ($user) {
             if (isset($user['is_approved']) && (int)$user['is_approved'] === 0) {
@@ -46,7 +46,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'login
                 $error = 'Your account is inactive.';
             } elseif (password_verify($password, (string)($user['password_hash'] ?? ''))) {
                 session_regenerate_id(true);
-                $roleVal = (string)($user['role'] ?? $user['role_name'] ?? 'User');
+                $roleVal = trim((string)($user['role'] ?? $user['role_name'] ?? 'User'));
                 $fullName = trim((string)($user['firstname'] ?? '') . ' ' . (string)($user['lastname'] ?? ''));
                 if ($fullName === '') {
                     $fullName = (string)($user['name'] ?? $user['username']);
@@ -80,6 +80,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'login
 $isLoggedIn = !empty($_SESSION['user_id']);
 $isGlobal   = $isLoggedIn && isGlobalRole();
 $userBranch = isset($_SESSION['branch_id']) && $_SESSION['branch_id'] !== null ? (int)$_SESSION['branch_id'] : null;
+
+$displayName = (string)($_SESSION['full_name'] ?? $_SESSION['name'] ?? $_SESSION['username'] ?? 'User');
+$displayRole = (string)($_SESSION['role_name'] ?? $_SESSION['role'] ?? 'User');
 
 // Map branch_id => module info
 $branchModules = [
@@ -346,6 +349,7 @@ $branchModules = [
             color: #64748b;
             font-size: 13px;
         }
+        
     </style>
 </head>
 <body>
@@ -392,8 +396,8 @@ $branchModules = [
                 </div>
                 <div class="session-bar">
                     <span>
-                        <strong><?= e((string)$_SESSION['full_name']) ?></strong>
-                        (<?= e((string)($_SESSION['role_name'] ?? $_SESSION['role'] ?? 'User')) ?>)
+                        <strong><?= e($displayName) ?></strong>
+                        (<?= e($displayRole) ?>)
                     </span>
                     <a href="index.php?logout=1" class="logout-btn">Logout</a>
                 </div>
