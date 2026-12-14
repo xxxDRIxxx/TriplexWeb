@@ -158,6 +158,14 @@ foreach ($columns_to_check as $column => $definition) {
     }
 }
 
+$hasItemCategoryCol = $pdo->query("SELECT COL_LENGTH('dbo.items', 'category')")->fetchColumn() !== null;
+$hasItemSizeCol     = $pdo->query("SELECT COL_LENGTH('dbo.items', 'size')")->fetchColumn() !== null;
+$hasCategoryIdCol   = $pdo->query("SELECT COL_LENGTH('dbo.items', 'category_id')")->fetchColumn() !== null;
+$hasIsRollCol       = $pdo->query("SELECT COL_LENGTH('dbo.items', 'is_roll')")->fetchColumn() !== null;
+$hasRollLenCol      = $pdo->query("SELECT COL_LENGTH('dbo.items', 'roll_length')")->fetchColumn() !== null;
+$hasPriceCol        = $pdo->query("SELECT COL_LENGTH('dbo.items', 'price')")->fetchColumn() !== null;
+$hasUpdatedAtCol    = $pdo->query("SELECT COL_LENGTH('dbo.items', 'updated_at')")->fetchColumn() !== null;
+
 $makatiBranchId    = function_exists('getBranchIdByName') ? (int)getBranchIdByName($pdo, 'Makati') : 1;
 $canSeeAllBranches = function_exists('canViewAllBranchesInventory') ? (bool)canViewAllBranchesInventory() : $isGlobalAdmin;
 $canAcceptStock    = function_exists('canAcceptOrRejectBranchStock')
@@ -372,7 +380,6 @@ if (isset($_POST['action']) && in_array($_POST['action'], ['approve_request', 'r
             exit;
         }
         $overrideBranchId = (int)($_POST['override_branch_id'] ?? $makatiBranchId);
-        $overrideBranchName = function_exists('getBranchNameById') ? getBranchNameById($pdo, $overrideBranchId) : 'Makati';
         $upd = $pdo->prepare(
             "UPDATE dbo.stock_requests
              SET is_locked = 0,
@@ -520,15 +527,7 @@ foreach (['delete_category' => ['dbo.categories', 'cat_deleted'], 'delete_size' 
     }
 }
 
-// Item Create / Update / Delete
-$hasItemCategoryCol = $pdo->query("SELECT COL_LENGTH('dbo.items', 'category')")->fetchColumn() !== null;
-$hasItemSizeCol     = $pdo->query("SELECT COL_LENGTH('dbo.items', 'size')")->fetchColumn() !== null;
-$hasCategoryIdCol   = $pdo->query("SELECT COL_LENGTH('dbo.items', 'category_id')")->fetchColumn() !== null;
-$hasIsRollCol       = $pdo->query("SELECT COL_LENGTH('dbo.items', 'is_roll')")->fetchColumn() !== null;
-$hasRollLenCol      = $pdo->query("SELECT COL_LENGTH('dbo.items', 'roll_length')")->fetchColumn() !== null;
-$hasPriceCol        = $pdo->query("SELECT COL_LENGTH('dbo.items', 'price')")->fetchColumn() !== null;
-$hasUpdatedAtCol    = $pdo->query("SELECT COL_LENGTH('dbo.items', 'updated_at')")->fetchColumn() !== null;
-
+// Item Create / Update / Delete (Schema-safe for dbo.items)
 if (isset($_POST['action']) && $_POST['action'] === 'create_item') {
     $itemName = trim((string)($_POST['item_name'] ?? ''));
     $category = trim((string)($_POST['category'] ?? 'General'));
@@ -536,18 +535,14 @@ if (isset($_POST['action']) && $_POST['action'] === 'create_item') {
     $isRoll   = isset($_POST['is_roll']) ? 1 : 0;
     $rollLen  = ($isRoll && ($_POST['roll_length'] ?? '') !== '') ? (float)$_POST['roll_length'] : null;
     $qty      = (int)($_POST['quantity'] ?? 0);
-    $sku      = function_exists('generateMakatiSKU')
-        ? generateMakatiSKU($pdo)
-        : ('TRX-' . strtoupper(substr(uniqid(), -6)));
-    $actor    = (string)($_SESSION['full_name'] ?? $_SESSION['name'] ?? $_SESSION['username'] ?? 'User');
+    $sku      = generateMakatiSKU($pdo);
+    $actor    = (string)($_SESSION['full_name'] ?? $_SESSION['name'] ?? $_SESSION['username'] ?? 'Makati User');
 
     if ($category !== '') {
-        $pdo->prepare('IF NOT EXISTS (SELECT 1 FROM dbo.categories WHERE name = :n) INSERT INTO dbo.categories (name) VALUES (:n)')
-            ->execute([':n' => $category]);
+        $pdo->prepare('IF NOT EXISTS (SELECT 1 FROM dbo.categories WHERE name = :n) INSERT INTO dbo.categories (name) VALUES (:n)')->execute([':n' => $category]);
     }
     if ($size !== '') {
-        $pdo->prepare('IF NOT EXISTS (SELECT 1 FROM dbo.sizes WHERE name = :n) INSERT INTO dbo.sizes (name) VALUES (:n)')
-            ->execute([':n' => $size]);
+        $pdo->prepare('IF NOT EXISTS (SELECT 1 FROM dbo.sizes WHERE name = :n) INSERT INTO dbo.sizes (name) VALUES (:n)')->execute([':n' => $size]);
     }
 
     $categoryId = null;
@@ -564,7 +559,7 @@ if (isset($_POST['action']) && $_POST['action'] === 'create_item') {
         ':name' => $itemName,
         ':sku'  => $sku,
         ':qty'  => $qty,
-        ':bid'  => $bicutanBranchId ?? $makatiBranchId,
+        ':bid'  => $makatiBranchId,
     ];
 
     if ($hasCategoryIdCol) {
@@ -608,7 +603,7 @@ if (isset($_POST['action']) && $_POST['action'] === 'create_item') {
     if ($newId > 0 && function_exists('checkAndNotifyLowStock')) {
         checkAndNotifyLowStock($pdo, $newId);
     }
-    if ($qty > 0 && function_exists('logMakatiTx')) {
+    if ($qty > 0) {
         logMakatiTx($pdo, 'ADDED_STOCK', $newId, "Added item {$itemName} ({$sku}) qty {$qty} by {$actor}", $qty);
     }
     header("Location: {$self}?tab=inventory&msg=item_added");
@@ -616,14 +611,14 @@ if (isset($_POST['action']) && $_POST['action'] === 'create_item') {
 }
 
 if (isset($_POST['action']) && $_POST['action'] === 'update_item') {
-    $id       = (int)$_POST['id'];
+    $id       = (int)($_POST['id'] ?? 0);
     $itemName = trim((string)($_POST['item_name'] ?? ''));
     $category = trim((string)($_POST['category'] ?? 'General'));
     $size     = trim((string)($_POST['size'] ?? 'Standard'));
     $isRoll   = isset($_POST['is_roll']) ? 1 : 0;
     $rollLen  = ($isRoll && ($_POST['roll_length'] ?? '') !== '') ? (float)$_POST['roll_length'] : null;
-    $qty      = (int)($_POST['quantity'] ?? 0);
-    $actor    = (string)($_SESSION['full_name'] ?? $_SESSION['name'] ?? $_SESSION['username'] ?? 'User');
+    $qty      = max(0, (int)($_POST['quantity'] ?? 0));
+    $actor    = (string)($_SESSION['full_name'] ?? $_SESSION['name'] ?? $_SESSION['username'] ?? 'Makati User');
 
     $oldStmt = $pdo->prepare('SELECT quantity FROM dbo.items WHERE id = :id');
     $oldStmt->execute([':id' => $id]);
@@ -631,52 +626,60 @@ if (isset($_POST['action']) && $_POST['action'] === 'update_item') {
 
     $categoryId = null;
     if ($hasCategoryIdCol && $category !== '') {
-        $pdo->prepare('IF NOT EXISTS (SELECT 1 FROM dbo.categories WHERE name = :n) INSERT INTO dbo.categories (name) VALUES (:n)')
-            ->execute([':n' => $category]);
-        $catStmt = $pdo->prepare('SELECT TOP (1) id FROM dbo.categories WHERE LOWER(name) = LOWER(:n)');
-        $catStmt->execute([':n' => $category]);
+        $insCat = $pdo->prepare('IF NOT EXISTS (SELECT 1 FROM dbo.categories WHERE LOWER(name) = LOWER(:name)) INSERT INTO dbo.categories (name) VALUES (:name2)');
+        $insCat->execute([
+            ':name'  => $category,
+            ':name2' => $category,
+        ]);
+
+        $catStmt = $pdo->prepare('SELECT TOP (1) id FROM dbo.categories WHERE LOWER(name) = LOWER(:name)');
+        $catStmt->execute([':name' => $category]);
         $foundCatId = $catStmt->fetchColumn();
         $categoryId = $foundCatId !== false ? (int)$foundCatId : null;
     }
 
-    $sets = ['item_name = :name', 'quantity = :qty'];
+    $sets = [
+        'item_name = :item_name',
+        'quantity = :quantity',
+    ];
     $params = [
-        ':name' => $itemName,
-        ':qty'  => $qty,
-        ':id'   => $id,
+        ':item_name' => $itemName,
+        ':quantity'  => $qty,
+        ':id'        => $id,
     ];
 
     if ($hasCategoryIdCol) {
-        $sets[] = 'category_id = :cat_id';
-        $params[':cat_id'] = $categoryId;
+        $sets[] = 'category_id = :category_id';
+        $params[':category_id'] = $categoryId;
     }
     if ($hasItemCategoryCol) {
-        $sets[] = '[category] = :cat';
-        $params[':cat'] = $category;
+        $sets[] = '[category] = :category';
+        $params[':category'] = $category;
     }
     if ($hasItemSizeCol) {
-        $sets[] = '[size] = :sz';
-        $params[':sz'] = $size;
+        $sets[] = '[size] = :size';
+        $params[':size'] = $size;
     }
     if ($hasIsRollCol) {
-        $sets[] = 'is_roll = :roll';
-        $params[':roll'] = $isRoll;
+        $sets[] = 'is_roll = :is_roll';
+        $params[':is_roll'] = $isRoll;
     }
     if ($hasRollLenCol) {
-        $sets[] = 'roll_length = :len';
-        $params[':len'] = $rollLen;
+        $sets[] = 'roll_length = :roll_length';
+        $params[':roll_length'] = $rollLen;
     }
     if ($hasUpdatedAtCol) {
         $sets[] = 'updated_at = SYSDATETIME()';
     }
 
     $sql = 'UPDATE dbo.items SET ' . implode(', ', $sets) . ' WHERE id = :id';
-    $pdo->prepare($sql)->execute($params);
+    $stmt = $pdo->prepare($sql);
+    $stmt->execute($params);
 
     if (function_exists('checkAndNotifyLowStock')) {
         checkAndNotifyLowStock($pdo, $id);
     }
-    if ($oldQty !== $qty && function_exists('logMakatiTx')) {
+    if ($oldQty !== $qty) {
         $diff = $qty - $oldQty;
         logMakatiTx($pdo, $diff > 0 ? 'ADDED_STOCK' : 'DEDUCTED_STOCK', $id, "Updated item {$itemName} from {$oldQty} to {$qty} by {$actor}", $diff);
     }
@@ -692,10 +695,21 @@ if (isset($_GET['action']) && $_GET['action'] === 'delete_item') {
 }
 
 $catalogResult = null;
-if (function_exists('handleCatalogImportAndAdd')) {
-    $catalogResult = handleCatalogImportAndAdd($pdo, $makatiBranchId, 'Makati');
-} elseif (function_exists('handleCatalogPostAction')) {
-    $catalogResult = handleCatalogPostAction($pdo, 'Makati');
+try {
+    if (function_exists('handleCatalogImportAndAdd')) {
+        $catalogResult = handleCatalogImportAndAdd($pdo, $makatiBranchId, 'Makati');
+    } elseif (function_exists('handleCatalogPostAction')) {
+        $catalogResult = handleCatalogPostAction($pdo, 'Makati');
+    }
+} catch (Throwable $e) {
+    error_log('Makati catalog handler error: ' . $e->getMessage());
+    $catAct = strtolower(trim((string)($_POST['catalog_action'] ?? '')));
+    $isItemCat = in_array($catAct, ['add_single_item', 'import_items_excel', 'add_inventory_item', 'import_inventory_file', 'add_item_single', 'import_inventory'], true)
+        || !empty($_FILES['inventory_import_file']['tmp_name'])
+        || !empty($_FILES['item_excel']['tmp_name']);
+    $_SESSION['last_request_error'] = $e->getMessage();
+    header('Location: ?tab=' . ($isItemCat ? 'inventory' : 'history') . '&msg=error_catalog');
+    exit;
 }
 if ($catalogResult !== null) {
     $catAct = strtolower(trim((string)($_POST['catalog_action'] ?? '')));
@@ -864,6 +878,8 @@ if (isset($_POST['action']) && in_array($_POST['action'], ['submit_makati_reques
               :width, :height, :unit, :marking, :care_of, 'For Receiving', SYSDATETIME(), SYSDATETIME())"
         );
 
+        $getNewReqId = $pdo->prepare('SELECT TOP (1) id FROM dbo.stock_requests WHERE batch_reference = :bref ORDER BY id DESC');
+
         $shortageWarnings = [];
         $success_count = 0;
 
@@ -894,6 +910,10 @@ if (isset($_POST['action']) && in_array($_POST['action'], ['submit_makati_reques
             ]);
 
             $newReqId = (int)($pdo->lastInsertId() ?: 0);
+            if ($newReqId <= 0) {
+                $getNewReqId->execute([':bref' => $batch_ref]);
+                $newReqId = (int)($getNewReqId->fetchColumn() ?: 0);
+            }
             if ($r_type === 'STANDARD' && $iid > 0 && function_exists('deductItemStockSafely')) {
                 deductItemStockSafely($pdo, $iid, $qty);
             }
@@ -922,6 +942,7 @@ if (isset($_POST['action']) && in_array($_POST['action'], ['submit_makati_reques
             $pdo->rollBack();
         }
         error_log('Makati request error: ' . $e->getMessage());
+        $_SESSION['last_request_error'] = $e->getMessage();
         header('Location: ?tab=inventory&msg=error_request');
         exit;
     }
@@ -930,6 +951,7 @@ if (isset($_POST['action']) && in_array($_POST['action'], ['submit_makati_reques
 $queue_requests = $pdo->query("
     SELECT r.*, c.company_name,
            COALESCE(sb.name, b.name, 'Makati') AS branch_name,
+           COALESCE(sb.name, b.name, 'Makati') AS source_branch_name,
            COALESCE(i.item_name, r.paper_item_name, 'Special Cut Item') AS item_name,
            COALESCE(i.sku, 'SPECIAL') AS sku,
            COALESCE(i.quantity, 0) AS available_stock
@@ -946,14 +968,20 @@ $queues_data = $queue_requests;
 
 $production_data = $pdo->query("
     SELECT r.*, c.company_name,
+           COALESCE(sb.name, b.name, 'Makati') AS source_branch_name,
            COALESCE(i.item_name, r.paper_item_name, 'Paper Item') AS item_name,
            COALESCE(i.sku, 'PROD') AS sku
     FROM dbo.stock_requests r
     LEFT JOIN dbo.companies c ON r.company_id = c.id
     LEFT JOIN dbo.items i ON r.item_id = i.id
+    LEFT JOIN dbo.branches sb ON r.source_branch_id = sb.id
+    LEFT JOIN dbo.branches b ON r.branch_id = b.id
     WHERE r.request_type = 'FOR_PRODUCTION' OR r.production_status IN ('For Production', 'Ready for Delivery')
     ORDER BY r.created_at DESC
 ")->fetchAll(PDO::FETCH_ASSOC);
+
+$catCond  = $hasItemCategoryCol ? " OR i.category LIKE '%Special Cut%'" : '';
+$sizeCond = $hasItemSizeCol     ? " OR i.size LIKE '%Special Cut%'" : '';
 
 $special_cut_orders = $pdo->query("
     SELECT r.*, c.company_name,
@@ -965,7 +993,7 @@ $special_cut_orders = $pdo->query("
     LEFT JOIN dbo.companies c ON r.company_id = c.id
     LEFT JOIN dbo.branches sb ON r.source_branch_id = sb.id
     LEFT JOIN dbo.branches b ON r.branch_id = b.id
-    WHERE r.request_type = 'SPECIAL' OR r.purpose LIKE '%Special Cut%'
+    WHERE r.request_type = 'SPECIAL'{$catCond}{$sizeCond} OR r.purpose LIKE '%Special Cut%'
     ORDER BY r.id DESC
 ")->fetchAll(PDO::FETCH_ASSOC);
 
@@ -1013,8 +1041,7 @@ $branchNotifications = function_exists('getBranchNotifications') ? getBranchNoti
 $unseenNotifCount    = function_exists('countUnseenNotifications') ? countUnseenNotifications($branchNotifications) : 0;
 $flashWarnings       = $_SESSION['flash_shortage_warnings'] ?? [];
 unset($_SESSION['flash_shortage_warnings']);
-?>
-<?php
+
 $regular_items = [];
 $roll_items = [];
 foreach ($items as $it) {
@@ -1256,6 +1283,15 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
             z-index: 1200;
         }
 
+        @media (min-width: 769px) {
+            .sidebar {
+                position: sticky;
+                top: 0;
+                height: 100vh;
+                overflow-y: auto;
+            }
+        }
+
         .sidebar-brand {
             padding: 20px 18px;
             font-size: 1.05rem;
@@ -1398,7 +1434,7 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
         .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 14px; margin-bottom: 20px; }
         .stat-card { background: var(--card-bg); padding: 16px; border-radius: var(--radius); border: 1px solid var(--border-color); box-shadow: var(--shadow-sm); }
         .stat-card span { font-size: 0.72rem; color: var(--text-muted); font-weight: 600; text-transform: uppercase; }
-        .stat-card h3 { margin-top: 6px; font-size: 1.35rem; font-weight: 700; color: var(--text-main); }
+        .stat-card h3 { margin-top: 6px; font-size: 1.35rem; font-weight: 700; color: var(--text-main); font-variant-numeric: tabular-nums; }
 
         .toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; }
         .toolbar h2 { font-size: 1.05rem; font-weight: 600; color: var(--text-main); }
@@ -1443,19 +1479,86 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
 
         .excel-table-card {
             background: var(--card-bg);
-            border-radius: var(--radius);
+            border-radius: 10px;
             border: 1px solid var(--border-color);
             box-shadow: var(--shadow-sm);
             width: 100%;
-            overflow-x: auto;
+            max-height: 540px;
+            overflow: auto;
             margin-bottom: 20px;
         }
 
-        .excel-grid { width: 100%; border-collapse: collapse; text-align: left; font-size: 0.8rem; }
-        .excel-grid th, .excel-grid td { padding: 7px 9px; border: 1px solid var(--border-color); vertical-align: middle; }
-        .excel-grid th { background-color: #f1f5f9; color: #334155; font-weight: 600; text-transform: uppercase; font-size: 0.7rem; letter-spacing: 0.4px; }
-        .excel-grid tbody tr:nth-child(even) { background-color: #fafafa; }
-        .excel-grid tbody tr:hover { background-color: #f1f5f9; }
+        .excel-grid {
+            width: 100%;
+            border-collapse: separate;
+            border-spacing: 0;
+            text-align: left;
+            font-size: 0.8rem;
+            font-variant-numeric: tabular-nums;
+        }
+
+        .excel-grid th, .excel-grid td {
+            padding: 7px 9px;
+            border-right: 1px solid var(--border-color);
+            border-bottom: 1px solid var(--border-color);
+            vertical-align: middle;
+        }
+
+        .excel-grid th {
+            position: sticky;
+            top: 0;
+            z-index: 10;
+            background-color: #f1f5f9;
+            color: #334155;
+            font-weight: 600;
+            text-transform: uppercase;
+            font-size: 0.7rem;
+            letter-spacing: 0.4px;
+            box-shadow: inset 0 -1px 0 var(--border-color);
+        }
+
+        .excel-grid td {
+            background-color: #ffffff;
+        }
+
+        .excel-grid tbody tr:nth-child(even) td {
+            background-color: #fafafa;
+        }
+
+        .excel-grid tbody tr:hover td {
+            background-color: #f1f5f9;
+        }
+
+        .excel-grid th:first-child {
+            left: 0;
+            z-index: 12;
+            background-color: #f1f5f9;
+            box-shadow: inset -1px 0 var(--border-color), inset 0 -1px 0 var(--border-color);
+        }
+
+        .excel-grid td:first-child {
+            position: sticky;
+            left: 0;
+            z-index: 5;
+            background-color: #ffffff;
+            box-shadow: inset -1px 0 var(--border-color);
+        }
+
+        .excel-grid tbody tr:nth-child(even) td:first-child {
+            background-color: #fafafa;
+        }
+
+        .excel-grid tbody tr:hover td:first-child {
+            background-color: #f1f5f9;
+        }
+
+        .excel-grid th:last-child, .excel-grid td:last-child {
+            border-right: 0;
+        }
+
+        .excel-grid tbody tr:last-child td {
+            border-bottom: 0;
+        }
 
         code { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.75rem; background: #f1f5f9; padding: 2px 4px; border-radius: 4px; color: #334155; border: 1px solid #cbd5e1; }
 
@@ -1517,245 +1620,6 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
             .sidebar { position: fixed; top: 60px; left: -265px; height: calc(100vh - 60px); width: 265px; background: linear-gradient(180deg, #091326 0%, #060d1a 100%); transition: transform 0.3s ease; }
             .sidebar.mobile-open { transform: translateX(265px); }
             .main-content { padding: 14px; margin-left: 0 !important; }
-        }
-
-        .card {
-            border-radius: 12px;
-            border: 1px solid #e2e8f0;
-            box-shadow: 0 4px 14px rgba(15, 23, 42, 0.04);
-        }
-
-        .excel-table-card {
-            border-radius: 12px;
-            border: 1px solid #e2e8f0;
-            box-shadow: 0 4px 14px rgba(15, 23, 42, 0.04);
-        }
-
-        .excel-grid,
-        .table {
-            font-variant-numeric: tabular-nums;
-        }
-
-        .excel-grid th,
-        .table th {
-            position: sticky;
-            top: 0;
-            z-index: 2;
-            background-color: #f8fafc;
-            color: #475569;
-            border-bottom: 1px solid #e2e8f0;
-            padding: 9px 10px;
-        }
-
-        .excel-grid td,
-        .table td {
-            border-top: 0;
-            border-bottom: 1px solid #f1f5f9;
-            padding: 8px 10px;
-        }
-
-        .excel-grid tbody tr:last-child td,
-        .table tbody tr:last-child td {
-            border-bottom: 0;
-        }
-
-        .excel-grid tbody tr:hover,
-        .table tbody tr:hover {
-            background-color: #f8fafc;
-        }
-
-        .stat-card {
-            border-radius: 12px;
-            border: 1px solid #e2e8f0;
-            box-shadow: 0 2px 8px rgba(15, 23, 42, 0.03);
-            transition: transform 0.15s ease, box-shadow 0.15s ease;
-        }
-
-        .stat-card:hover {
-            transform: translateY(-1px);
-            box-shadow: 0 6px 16px rgba(15, 23, 42, 0.06);
-        }
-
-        .btn {
-            border-radius: 8px;
-            font-weight: 600;
-            transition: background-color 0.15s ease, transform 0.1s ease, box-shadow 0.15s ease;
-        }
-
-        .btn:active {
-            transform: translateY(1px);
-        }
-
-        input:focus,
-        select:focus,
-        textarea:focus,
-        .form-control:focus,
-        .form-select:focus {
-            outline: none;
-            border-color: #2563eb !important;
-            box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
-        }
-
-        .modal-content {
-            border-radius: 14px;
-            border: 1px solid #e2e8f0;
-            box-shadow: 0 20px 45px rgba(15, 23, 42, 0.18);
-        }
-
-
-        .ui-compact .excel-grid th,
-        .ui-compact .excel-grid td,
-        .ui-compact .table th,
-        .ui-compact .table td {
-            padding-top: 5px;
-            padding-bottom: 5px;
-            font-size: 0.78rem;
-        }
-
-        .stat-card {
-            border-top: 3px solid #2563eb;
-        }
-
-        .stat-card:nth-child(2) {
-            border-top-color: #d97706;
-        }
-
-        .stat-card:nth-child(3) {
-            border-top-color: #c2410c;
-        }
-
-        .stat-card:nth-child(4) {
-            border-top-color: #ef4444;
-        }
-
-        .stat-card:nth-child(5) {
-            border-top-color: #059669;
-        }
-
-        .excel-grid th:first-child,
-        .excel-grid td:first-child {
-            background-color: inherit;
-        }
-
-        .modal-header {
-            border-bottom: 1px solid #e2e8f0;
-            padding-bottom: 12px;
-            margin-bottom: 14px;
-        }
-
-        .modal-footer {
-            border-top: 1px solid #e2e8f0;
-            padding-top: 14px;
-            margin-top: 16px;
-        }
-
-        @media (min-width: 769px) {
-            .sidebar {
-                position: sticky;
-                top: 0;
-                height: 100vh;
-                overflow-y: auto;
-            }
-        }
-
-        .excel-table-card {
-            max-height: 540px;
-            overflow-y: auto;
-            overflow-x: auto;
-        }
-
-        .card .table-responsive {
-            max-height: 540px;
-            overflow-y: auto;
-            overflow-x: auto;
-        }
-
-        .excel-grid th,
-        .table th {
-            position: sticky;
-            top: 0;
-            z-index: 2;
-        }
-
-        .excel-table-card,
-        .card .table-responsive {
-            border-radius: 10px;
-            border: 1px solid #cbd5e1;
-            background: #ffffff;
-            max-height: 540px;
-            overflow-y: auto;
-            overflow-x: auto;
-        }
-
-        .excel-grid,
-        .table {
-            border-collapse: separate;
-            border-spacing: 0;
-            width: 100%;
-        }
-
-        .excel-grid th,
-        .table th {
-            position: sticky;
-            top: 0;
-            z-index: 10;
-            background-color: #f1f5f9;
-            color: #334155;
-            box-shadow: inset 0 -1px 0 #cbd5e1;
-        }
-
-        .excel-grid td,
-        .table td {
-            background-color: #ffffff;
-            border-bottom: 1px solid #e2e8f0;
-            border-right: 1px solid #e2e8f0;
-        }
-
-        .excel-grid tbody tr:nth-child(even) td {
-            background-color: #fafafa;
-        }
-
-        .excel-grid tbody tr:hover td,
-        .table tbody tr:hover td {
-            background-color: #f1f5f9;
-        }
-
-        .excel-grid th:last-child,
-        .excel-grid td:last-child,
-        .table th:last-child,
-        .table td:last-child {
-            border-right: 0;
-        }
-
-        .excel-grid tbody tr:last-child td,
-        .table tbody tr:last-child td {
-            border-bottom: 0;
-        }
-
-        .excel-grid th:first-child,
-        .table th:first-child {
-            left: 0;
-            z-index: 12;
-            background-color: #f1f5f9;
-            box-shadow: inset -1px 0 #cbd5e1, inset 0 -1px 0 #cbd5e1;
-        }
-
-        .excel-grid td:first-child,
-        .table td:first-child {
-            position: sticky;
-            left: 0;
-            z-index: 5;
-            background-color: #ffffff;
-            box-shadow: inset -1px 0 #e2e8f0;
-        }
-
-        .excel-grid tbody tr:nth-child(even) td:first-child {
-            background-color: #fafafa;
-        }
-
-        .excel-grid tbody tr:hover td:first-child,
-        .table tbody tr:hover td:first-child {
-            background-color: #f1f5f9;
         }
     </style>
 </head>
@@ -1962,10 +1826,13 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
     <?php endif; ?>
 
     <?php if ($msg !== ''): ?>
-        <div class="alert alert-success no-print">
-            Action completed: <strong><?php echo htmlspecialchars($msg); ?></strong>
+        <?php $isErrMsg = strpos($msg, 'error') === 0 || strpos($msg, 'missing') === 0 || strpos($msg, 'validation') === 0; ?>
+        <div class="alert <?php echo $isErrMsg ? 'alert-danger' : 'alert-success'; ?> no-print">
+            <?php echo $isErrMsg ? 'Action failed:' : 'Action completed:'; ?> <strong><?php echo htmlspecialchars($msg); ?></strong>
             <?php if (!empty($_SESSION['import_summary'])): ?> — <?php echo htmlspecialchars((string)$_SESSION['import_summary']); unset($_SESSION['import_summary']); ?><?php endif; ?>
+            <?php if (!empty($_SESSION['import_error_detail'])): ?> — <?php echo htmlspecialchars((string)$_SESSION['import_error_detail']); unset($_SESSION['import_error_detail']); ?><?php endif; ?>
             <?php if (!empty($_SESSION['last_manual_request_msg'])): ?> — <?php echo htmlspecialchars((string)$_SESSION['last_manual_request_msg']); unset($_SESSION['last_manual_request_msg']); ?><?php endif; ?>
+            <?php if (!empty($_SESSION['last_request_error'])): ?> — <?php echo htmlspecialchars((string)$_SESSION['last_request_error']); unset($_SESSION['last_request_error']); ?><?php endif; ?>
         </div>
     <?php endif; ?>
 

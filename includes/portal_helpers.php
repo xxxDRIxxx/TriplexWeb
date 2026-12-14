@@ -465,12 +465,15 @@ if (!function_exists('notifyOrderRequestStakeholders')) {
         $msg   = "{$requestingBranchName} requested {$qty} unit(s) of {$itemName}. {$sourcingRuleText}";
 
         try {
+            $hasRoleNameCol = $pdo->query("SELECT COL_LENGTH('dbo.users', 'role_name')")->fetchColumn() !== null;
+            $roleExpr = $hasRoleNameCol ? "COALESCE(u.role_name, u.[role], '')" : "COALESCE(u.[role], '')";
+
             $stmt = $pdo->prepare(
                 "SELECT DISTINCT u.id, COALESCE(u.branch_id, :bid1) AS effective_branch_id
                  FROM dbo.users u
                  WHERE COALESCE(u.is_active, 1) = 1
                    AND (
-                       LOWER(LTRIM(RTRIM(COALESCE(u.role_name, u.[role], '')))) IN ('admin', 'operations', 'it support', 'it', 'logistics')
+                       LOWER(LTRIM(RTRIM({$roleExpr}))) IN ('admin', 'operations', 'it support', 'it', 'logistics')
                        OR u.branch_id = :bid2
                        OR LOWER(LTRIM(RTRIM(COALESCE(u.branch, '')))) = LOWER(LTRIM(RTRIM(:bname)))
                    )"
@@ -761,7 +764,7 @@ if (!function_exists('processShortfallAndAutoTransfer')) {
         $localQty  = (int)$localItem['quantity'];
         $threshold = (int)$localItem['safety_stock'];
         $reqBranch = (string)($localItem['branch_name'] ?? 'Requesting Branch');
-        $extItemId = $localItem['external_item_id'];
+        $extItemId = $localItem['external_item_id'] ?? null;
         $itemName  = (string)$localItem['item_name'];
         $policy    = getItemReplenishmentPolicy($itemName);
 
@@ -871,19 +874,21 @@ if (!function_exists('processShortfallAndAutoTransfer')) {
             JOIN dbo.branches b ON i.branch_id = b.id
             WHERE i.branch_id <> :req_bid
               AND i.quantity > COALESCE(i.safety_stock, 15)
-              AND (
-                  (:ext_id IS NOT NULL AND i.external_item_id = :ext_id2)
-                  OR LOWER(LTRIM(RTRIM(i.item_name))) = LOWER(LTRIM(RTRIM(:iname)))
-              )
-            ORDER BY (i.quantity - COALESCE(i.safety_stock, 15)) DESC
         ";
-        $donorStmt = $pdo->prepare($donorSql);
-        $donorStmt->execute([
+        $donorParams = [
             ':req_bid' => $requestingBranchId,
-            ':ext_id'  => $extItemId,
-            ':ext_id2' => $extItemId,
             ':iname'   => $itemName,
-        ]);
+        ];
+        if ($extItemId !== null && $extItemId !== '') {
+            $donorSql .= " AND (i.external_item_id = :ext_id OR LOWER(LTRIM(RTRIM(i.item_name))) = LOWER(LTRIM(RTRIM(:iname)))) ";
+            $donorParams[':ext_id'] = (int)$extItemId;
+        } else {
+            $donorSql .= " AND LOWER(LTRIM(RTRIM(i.item_name))) = LOWER(LTRIM(RTRIM(:iname))) ";
+        }
+        $donorSql .= " ORDER BY (i.quantity - COALESCE(i.safety_stock, 15)) DESC ";
+
+        $donorStmt = $pdo->prepare($donorSql);
+        $donorStmt->execute($donorParams);
         $donors = $donorStmt->fetchAll(PDO::FETCH_ASSOC);
 
         $insTransfer = $pdo->prepare(
@@ -1018,7 +1023,7 @@ if (!function_exists('getBranchNotifications')) {
         $catFilter = '';
         $params = [];
         if ($category !== null && trim($category) !== '') {
-            $catFilter = ' AND COALESCE(n.notif_category, \'BRANCH\') = :ncat ';
+            $catFilter = " AND COALESCE(n.notif_category, 'BRANCH') = :ncat ";
             $params[':ncat'] = trim($category);
         }
 
@@ -1578,7 +1583,7 @@ if (!function_exists('handleCatalogImportAndAdd')) {
 
             $existingBranchItems = [];
             $existingSkus        = [];
-            $itemStmt = $pdo->query("SELECT LOWER(item_name) AS nm, LOWER(COALESCE(sku, '')) AS sk, branch_id FROM dbo.items");
+            $itemStmt = $pdo->query("SELECT LOWER(LTRIM(RTRIM(item_name))) AS nm, LOWER(COALESCE(sku, '')) AS sk, branch_id FROM dbo.items");
             foreach ($itemStmt->fetchAll(PDO::FETCH_ASSOC) as $rowDb) {
                 $dbName = (string)$rowDb['nm'];
                 $dbSku  = (string)$rowDb['sk'];
@@ -1604,7 +1609,7 @@ if (!function_exists('handleCatalogImportAndAdd')) {
             $pdo->beginTransaction();
             try {
                 foreach ($rows as $r) {
-                    $desc = substr(pickRowValue($r, $itemDescHeaders), 0, 250);
+                    $desc = substr(trim(pickRowValue($r, $itemDescHeaders)), 0, 250);
                     if ($desc === '' || preg_match('/^\d+$/', $desc)) {
                         $skipped++;
                         continue;
@@ -1713,7 +1718,7 @@ if (!function_exists('handleCatalogImportAndAdd')) {
             }
 
             $existingNames = [];
-            foreach ($pdo->query('SELECT LOWER(company_name) FROM dbo.companies')->fetchAll(PDO::FETCH_COLUMN) as $en) {
+            foreach ($pdo->query('SELECT LOWER(LTRIM(RTRIM(company_name))) FROM dbo.companies')->fetchAll(PDO::FETCH_COLUMN) as $en) {
                 $existingNames[(string)$en] = true;
             }
 
@@ -1727,7 +1732,7 @@ if (!function_exists('handleCatalogImportAndAdd')) {
             $pdo->beginTransaction();
             try {
                 foreach ($rows as $r) {
-                    $name  = substr(pickRowValue($r, $companyNameHeaders), 0, 250);
+                    $name  = substr(trim(pickRowValue($r, $companyNameHeaders)), 0, 250);
                     $idRaw = pickRowValue($r, $customerIdHeaders);
 
                     if ($name === '' || $name === '.' || preg_match('/^\d+$/', $name)) {
