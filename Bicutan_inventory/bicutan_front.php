@@ -2,15 +2,73 @@
 declare(strict_types=1);
 
 // =========================================================
-// FILE: bicutan_front.php (Old Bicutan UI + MS SQL Workflow)
+// FILE: bicutan_front.php (Bicutan UI + MS SQL Workflow)
 // =========================================================
 require_once __DIR__ . '/bicutan_backend.php';
+
+if (!function_exists('getBicutanOrderTimeframe')) {
+    function getBicutanOrderTimeframe(array $req): array
+    {
+        $createdDate = !empty($req['created_at']) ? substr((string)$req['created_at'], 0, 10) : date('Y-m-d');
+        $minDate = max(date('Y-m-d'), $createdDate);
+
+        if (!empty($req['target_date'])) {
+            $maxDate = substr((string)$req['target_date'], 0, 10);
+        } else {
+            $prio = (string)($req['priority'] ?? 'Willing to Wait');
+            if ($prio === 'Rush') {
+                $maxDate = date('Y-m-d', strtotime($createdDate . ' +1 day'));
+            } elseif ($prio === '2-3 Days' || stripos($prio, '2-3') !== false) {
+                $maxDate = date('Y-m-d', strtotime($createdDate . ' +3 days'));
+            } else {
+                $maxDate = date('Y-m-d', strtotime($createdDate . ' +7 days'));
+            }
+        }
+
+        if ($maxDate < $minDate) {
+            $maxDate = $minDate;
+        }
+
+        return ['min' => $minDate, 'max' => $maxDate];
+    }
+}
+
+if (!function_exists('getCountdownBadge')) {
+    function getCountdownBadge(array $req): string
+    {
+        $status = (string)($req['status'] ?? 'Pending');
+        if (in_array($status, ['Completed', 'Delivered'], true)) {
+            return '<span class="badge badge-success">Delivered / Completed</span>';
+        }
+        if ($status === 'Rejected') {
+            return '<span class="badge badge-danger">Rejected</span>';
+        }
+        if ($status === 'Ready for Delivery') {
+            return '<span class="badge badge-success">Done &amp; For Delivery</span>';
+        }
+
+        $refDate = !empty($req['redelivery_date'])
+            ? substr((string)$req['redelivery_date'], 0, 10)
+            : (!empty($req['scheduled_date']) ? substr((string)$req['scheduled_date'], 0, 10)
+            : (!empty($req['target_date']) ? substr((string)$req['target_date'], 0, 10) : null));
+
+        if (!empty($refDate)) {
+            $targetDt = $refDate . ' 23:59:59';
+        } else {
+            $days = (($req['priority'] ?? '') === 'Rush') ? 1 : 3;
+            $targetDt = date('Y-m-d 23:59:59', strtotime((string)$req['created_at'] . " + {$days} days"));
+        }
+
+        return '<span class="live-countdown" data-target="' . htmlspecialchars($targetDt, ENT_QUOTES, 'UTF-8') . '">...</span>';
+    }
+}
 
 if (!isset($queue_requests) || !is_array($queue_requests)) {
     if (isset($pdo) && $pdo instanceof PDO) {
         $queue_requests = $pdo->query("
             SELECT r.*, c.company_name,
                    COALESCE(sb.name, b.name, 'Bicutan') AS branch_name,
+                   COALESCE(sb.name, b.name, 'Bicutan') AS source_branch_name,
                    COALESCE(i.item_name, r.paper_item_name, 'Special Cut Item') AS item_name,
                    COALESCE(i.sku, 'SPECIAL') AS sku,
                    COALESCE(i.quantity, 0) AS available_stock
@@ -127,7 +185,9 @@ $canSeeAllBranches = !empty($canSeeAllBranches);
 $branchNotifications = (isset($branchNotifications) && is_array($branchNotifications)) ? $branchNotifications : [];
 $unseenNotifCount = isset($unseenNotifCount) ? (int)$unseenNotifCount : 0;
 $flashWarnings = (isset($flashWarnings) && is_array($flashWarnings)) ? $flashWarnings : [];
+$activePersonnel = (string)($_SESSION['full_name'] ?? $_SESSION['name'] ?? $_SESSION['username'] ?? 'TESTBICUTAN03');
 
+// Completed Items tab: ONLY completed or delivered items
 $page_completed = isset($_GET['page_completed']) ? max(1, (int)$_GET['page_completed']) : 1;
 $limit_completed = 10;
 $offset_completed = ($page_completed - 1) * $limit_completed;
@@ -135,7 +195,7 @@ $offset_completed = ($page_completed - 1) * $limit_completed;
 $completed_count = (int)$pdo->query("
     SELECT COUNT(*)
     FROM dbo.stock_requests
-    WHERE status IN ('Approved', 'Scheduled', 'Shipped', 'Shipping Already Accepted', 'Completed', 'Delivered', 'Ready for Delivery')
+    WHERE status IN ('Completed', 'Delivered')
 ")->fetchColumn();
 $total_pages_completed = max(1, (int)ceil($completed_count / $limit_completed));
 
@@ -154,7 +214,7 @@ $compStmt = $pdo->prepare("
     LEFT JOIN dbo.items i ON r.item_id = i.id
     LEFT JOIN dbo.branches sb ON r.source_branch_id = sb.id
     LEFT JOIN dbo.branches b ON r.branch_id = b.id
-    WHERE r.status IN ('Approved', 'Scheduled', 'Shipped', 'Shipping Already Accepted', 'Completed', 'Delivered', 'Ready for Delivery')
+    WHERE r.status IN ('Completed', 'Delivered')
     ORDER BY r.updated_at DESC
     OFFSET :off ROWS FETCH NEXT :lim ROWS ONLY
 ");
@@ -196,7 +256,7 @@ $scheduled_orders = $pdo->query("
     LEFT JOIN dbo.branches sb ON r.source_branch_id = sb.id
     LEFT JOIN dbo.branches b ON r.branch_id = b.id
     WHERE r.status = 'Scheduled'
-    ORDER BY CASE r.priority WHEN 'Rush' THEN 1 WHEN '2-3 Days' THEN 2 ELSE 3 END, COALESCE(r.target_date, r.updated_at) ASC
+    ORDER BY CASE r.priority WHEN 'Rush' THEN 1 WHEN '2-3 Days' THEN 2 ELSE 3 END, COALESCE(r.scheduled_date, r.target_date, r.updated_at) ASC
 ")->fetchAll(PDO::FETCH_ASSOC);
 
 $shipped_orders = $pdo->query("
@@ -209,7 +269,7 @@ $shipped_orders = $pdo->query("
     LEFT JOIN dbo.items i ON r.item_id = i.id
     LEFT JOIN dbo.branches sb ON r.source_branch_id = sb.id
     LEFT JOIN dbo.branches b ON r.branch_id = b.id
-    WHERE r.status IN ('Shipped', 'Shipping Already Accepted')
+    WHERE r.status IN ('Shipped', 'Shipping Already Accepted', 'Delayed')
     ORDER BY r.updated_at DESC
 ")->fetchAll(PDO::FETCH_ASSOC);
 
@@ -541,6 +601,7 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
         .badge-success { background-color: var(--success-bg); color: var(--success); }
         .badge-warning { background-color: var(--warning-bg); color: var(--warning); }
         .badge-danger { background-color: var(--danger-bg); color: var(--danger); }
+        .badge-normal { background-color: #eff6ff; color: #2563eb; border: 1px solid #bfdbfe; }
         .badge-special { background-color: #fef08a; color: #854d0e; font-weight: 700; padding: 2px 5px; border-radius: 4px; font-size: 0.65rem; border: 1px solid #fde047; }
         .badge-mark { background-color: #f3e8ff; color: #6b21a8; border: 1px solid #d8b4fe; padding: 2px 5px; border-radius: 4px; font-size: 0.65rem; font-weight: 600; }
         .badge-co { color: #0369a1; font-size: 0.75rem; font-weight: 600; }
@@ -555,8 +616,8 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
             position: absolute;
             right: 0;
             top: 110%;
-            width: 400px;
-            max-height: 430px;
+            width: 420px;
+            max-height: 440px;
             overflow-y: auto;
             background: #ffffff;
             border: 1px solid var(--border-color);
@@ -576,11 +637,12 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
 
         .modal { display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(15, 23, 42, 0.5); backdrop-filter: blur(4px); justify-content: center; align-items: center; z-index: 2000; padding: 16px; }
         .modal-content { background: var(--card-bg); padding: 24px; border-radius: var(--radius); width: 100%; max-width: 700px; max-height: 90vh; overflow-y: auto; border: 1px solid var(--border-color); }
-        .modal-content h3 { margin-bottom: 16px; font-size: 1.1rem; font-weight: 600; color: var(--text-main); }
-        .form-group { margin-bottom: 14px; }
-        .form-group label { display: block; margin-bottom: 5px; font-size: 0.8rem; font-weight: 600; color: #475569; }
+        .modal-content h3 { margin-bottom: 16px; font-size: 1.15rem; font-weight: 700; color: var(--text-main); }
+        .form-group { margin-bottom: 13px; }
+        .form-group label { display: block; margin-bottom: 5px; font-size: 0.8rem; font-weight: 600; color: #334155; }
         .form-group input, .form-group select, .form-group textarea { width: 100%; padding: 9px 12px; border: 1px solid var(--border-color); border-radius: 6px; font-size: 0.85rem; color: var(--text-main); background-color: #fff; }
         .form-group input:read-only { background-color: #f8fafc; color: var(--text-muted); }
+        .item-line-card { border: 1px solid #cbd5e1; background: #f8fafc; border-radius: 8px; padding: 12px; margin-bottom: 12px; }
         .modal-actions { margin-top: 20px; display: flex; justify-content: flex-end; gap: 8px; }
 
         @media print {
@@ -596,71 +658,87 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
             .main-content { padding: 14px; margin-left: 0 !important; }
         }
 
-
         .excel-table-card {
-        border-radius: 12px;
-        border: 1px solid #e2e8f0;
-        box-shadow: 0 4px 14px rgba(15, 23, 42, 0.04);
+            border-radius: 12px;
+            border: 1px solid #e2e8f0;
+            box-shadow: 0 4px 14px rgba(15, 23, 42, 0.04);
+            max-height: 540px;
+            overflow-y: auto;
+            overflow-x: auto;
+            background: #ffffff;
         }
 
         .excel-grid {
             font-variant-numeric: tabular-nums;
+            border-collapse: separate;
+            border-spacing: 0;
+            width: 100%;
         }
 
         .excel-grid th {
             position: sticky;
             top: 0;
-            z-index: 2;
-            background-color: #f8fafc;
-            color: #475569;
-            border-top: 0;
-            border-left: 0;
-            border-right: 0;
-            border-bottom: 1px solid #e2e8f0;
+            z-index: 10;
+            background-color: #f1f5f9;
+            color: #334155;
+            border-bottom: 1px solid #cbd5e1;
+            border-right: 1px solid #cbd5e1;
             padding: 9px 10px;
         }
 
         .excel-grid td {
-            border-left: 0;
-            border-right: 0;
-            border-top: 0;
-            border-bottom: 1px solid #f1f5f9;
+            background-color: #ffffff;
+            border-bottom: 1px solid #e2e8f0;
+            border-right: 1px solid #e2e8f0;
             padding: 8px 10px;
         }
 
-        .excel-grid tbody tr:last-child td {
-            border-bottom: 0;
+        .excel-grid tbody tr:nth-child(even) td {
+            background-color: #fafafa;
         }
 
-        .excel-grid tbody tr:hover {
-            background-color: #f8fafc;
+        .excel-grid tbody tr:hover td {
+            background-color: #f1f5f9;
         }
+
+        .excel-grid th:last-child, .excel-grid td:last-child { border-right: 0; }
+        .excel-grid tbody tr:last-child td { border-bottom: 0; }
+
+        .excel-grid th:first-child {
+            left: 0;
+            z-index: 12;
+            background-color: #f1f5f9;
+            box-shadow: inset -1px 0 #cbd5e1, inset 0 -1px 0 #cbd5e1;
+        }
+
+        .excel-grid td:first-child {
+            position: sticky;
+            left: 0;
+            z-index: 5;
+            background-color: #ffffff;
+            box-shadow: inset -1px 0 #e2e8f0;
+        }
+
+        .excel-grid tbody tr:nth-child(even) td:first-child { background-color: #fafafa; }
+        .excel-grid tbody tr:hover td:first-child { background-color: #f1f5f9; }
 
         .stat-card {
             border-radius: 12px;
             border: 1px solid #e2e8f0;
+            border-top: 3px solid #2563eb;
             box-shadow: 0 2px 8px rgba(15, 23, 42, 0.03);
-            transition: transform 0.15s ease, box-shadow 0.15s ease;
         }
-
-        .stat-card:hover {
-            transform: translateY(-1px);
-            box-shadow: 0 6px 16px rgba(15, 23, 42, 0.06);
-        }
+        .stat-card:nth-child(2) { border-top-color: #d97706; }
+        .stat-card:nth-child(3) { border-top-color: #c2410c; }
+        .stat-card:nth-child(4) { border-top-color: #ef4444; }
+        .stat-card:nth-child(5) { border-top-color: #059669; }
 
         .btn {
             border-radius: 8px;
             font-weight: 600;
-            transition: background-color 0.15s ease, transform 0.1s ease, box-shadow 0.15s ease;
         }
 
-        .btn:active {
-            transform: translateY(1px);
-        }
-
-        input:focus,
-        select:focus,
-        textarea:focus {
+        input:focus, select:focus, textarea:focus {
             outline: none;
             border-color: #2563eb !important;
             box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
@@ -672,159 +750,13 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
             box-shadow: 0 20px 45px rgba(15, 23, 42, 0.18);
         }
 
-        .ui-compact .excel-grid th,
-        .ui-compact .excel-grid td,
-        .ui-compact .table th,
-        .ui-compact .table td {
-            padding-top: 5px;
-            padding-bottom: 5px;
-            font-size: 0.78rem;
-        }
-
-        .stat-card {
-            border-top: 3px solid #2563eb;
-        }
-
-        .stat-card:nth-child(2) {
-            border-top-color: #d97706;
-        }
-
-        .stat-card:nth-child(3) {
-            border-top-color: #c2410c;
-        }
-
-        .stat-card:nth-child(4) {
-            border-top-color: #ef4444;
-        }
-
-        .stat-card:nth-child(5) {
-            border-top-color: #059669;
-        }
-
-        .excel-grid th:first-child,
-        .excel-grid td:first-child {
-            background-color: inherit;
-        }
-
-        .modal-header {
-            border-bottom: 1px solid #e2e8f0;
-            padding-bottom: 12px;
-            margin-bottom: 14px;
-        }
-
-        .modal-footer {
-            border-top: 1px solid #e2e8f0;
-            padding-top: 14px;
-            margin-top: 16px;
-        }
-
         @media (min-width: 769px) {
-        .sidebar {
-            position: sticky;
-            top: 0;
-            height: 100vh;
-            overflow-y: auto;
+            .sidebar {
+                position: sticky;
+                top: 0;
+                height: 100vh;
+                overflow-y: auto;
             }
-        }
-
-        .excel-table-card {
-            max-height: 540px;
-            overflow-y: auto;
-            overflow-x: auto;
-        }
-
-        .card .table-responsive {
-            max-height: 540px;
-            overflow-y: auto;
-            overflow-x: auto;
-        }
-
-        .excel-grid th,
-        .table th {
-            position: sticky;
-            top: 0;
-            z-index: 2;
-        }
-
-        .excel-table-card,
-        .card .table-responsive {
-            border-radius: 10px;
-            border: 1px solid #cbd5e1;
-            background: #ffffff;
-            max-height: 540px;
-            overflow-y: auto;
-            overflow-x: auto;
-        }
-
-        .excel-grid,
-        .table {
-            border-collapse: separate;
-            border-spacing: 0;
-            width: 100%;
-        }
-
-        .excel-grid th,
-        .table th {
-            position: sticky;
-            top: 0;
-            z-index: 10;
-            background-color: #f1f5f9;
-            color: #334155;
-            box-shadow: inset 0 -1px 0 #cbd5e1;
-        }
-
-        .excel-grid td,
-        .table td {
-            background-color: #ffffff;
-            border-bottom: 1px solid #e2e8f0;
-            border-right: 1px solid #e2e8f0;
-        }
-
-        .excel-grid tbody tr:nth-child(even) td {
-            background-color: #fafafa;
-        }
-
-        .excel-grid tbody tr:hover td,
-        .table tbody tr:hover td {
-            background-color: #f1f5f9;
-        }
-
-        .excel-grid th:last-child,
-        .excel-grid td:last-child,
-        .table th:last-child,
-        .table td:last-child {
-            border-right: 0;
-        }
-
-        .excel-grid tbody tr:last-child td,
-        .table tbody tr:last-child td {
-            border-bottom: 0;
-        }
-
-        .excel-grid th:first-child,
-        .table th:first-child {
-            left: 0;
-            z-index: 12;
-            background-color: #f1f5f9;
-            box-shadow: inset -1px 0 #cbd5e1, inset 0 -1px 0 #cbd5e1;
-        }
-
-        .excel-grid td:first-child,
-        .table td:first-child {
-            position: sticky;
-            left: 0;
-            z-index: 5;
-            background-color: #ffffff;
-            box-shadow: inset -1px 0 #e2e8f0;
-        }
-
-        .excel-grid tbody tr:nth-child(even) td:first-child {
-            background-color: #fafafa;
-        }
-
-        .excel-grid tbody tr:hover td:first-child,
-        .table tbody tr:hover td:first-child {
-            background-color: #f1f5f9;
         }
     </style>
 </head>
@@ -971,8 +903,9 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
 <div class="main-content">
 
     <div class="top-utility-bar no-print">
-        <div style="display:flex; align-items:center; gap:8px;">
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
             <a href="../index.php" class="btn btn-warning">← Back to Dashboard</a>
+            <button type="button" class="btn btn-success" onclick="openModal('addRequestModal')">+ File a Stock Request</button>
             <span class="badge badge-normal">Idle Timer: <strong id="bicutanTimerBadge">30</strong>s (Active on Cursor)</span>
         </div>
 
@@ -982,7 +915,7 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
             </button>
             <div id="notifDropdown" class="notif-dropdown">
                 <div class="toolbar" style="margin-bottom:8px;">
-                    <strong style="font-size:0.82rem;">Notifications (<?php echo count($branchNotifications); ?>)</strong>
+                    <strong style="font-size:0.82rem;">Notifications &amp; Branch Requests (<?php echo count($branchNotifications); ?>)</strong>
                     <?php if ($unseenNotifCount > 0): ?>
                         <form method="POST" style="display:inline;">
                             <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
@@ -997,20 +930,33 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
                     <?php foreach ($branchNotifications as $bn): ?>
                         <?php $seen = !empty($bn['is_seen']) || !empty($bn['is_read']); ?>
                         <div class="notif-item <?php echo $seen ? 'notif-seen' : 'notif-unseen'; ?>">
-                            <div><strong><?php echo htmlspecialchars((string)($bn['title'] ?? 'Notification')); ?></strong></div>
-                            <div><?php echo htmlspecialchars((string)($bn['message'] ?? '')); ?></div>
+                            <div style="display:flex; justify-content:space-between; gap:6px;">
+                                <strong><?php echo htmlspecialchars((string)($bn['title'] ?? 'Notification')); ?></strong>
+                                <?php if (!empty($bn['source_branch_name'])): ?>
+                                    <span class="badge badge-normal">From: <?php echo htmlspecialchars((string)$bn['source_branch_name']); ?></span>
+                                <?php endif; ?>
+                            </div>
+                            <div style="margin-top:3px;"><?php echo htmlspecialchars((string)($bn['message'] ?? '')); ?></div>
                             <div style="margin-top:6px; display:flex; justify-content:space-between; align-items:center;">
                                 <small><?php echo htmlspecialchars((string)($bn['created_at'] ?? '')); ?></small>
-                                <?php if (!$seen): ?>
+                                <div style="display:flex; gap:4px;">
+                                    <?php if (!$seen): ?>
+                                        <form method="POST" style="display:inline;">
+                                            <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
+                                            <input type="hidden" name="action" value="mark_seen">
+                                            <input type="hidden" name="notif_id" value="<?php echo (int)$bn['id']; ?>">
+                                            <button type="submit" class="btn" style="padding:2px 6px; font-size:0.68rem;">Seen</button>
+                                        </form>
+                                    <?php else: ?>
+                                        <span class="badge badge-success">Seen</span>
+                                    <?php endif; ?>
                                     <form method="POST" style="display:inline;">
                                         <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
-                                        <input type="hidden" name="action" value="mark_seen">
+                                        <input type="hidden" name="action" value="dismiss_notification">
                                         <input type="hidden" name="notif_id" value="<?php echo (int)$bn['id']; ?>">
-                                        <button type="submit" class="btn" style="padding:2px 6px; font-size:0.68rem;">Seen</button>
+                                        <button type="submit" class="btn btn-danger" style="padding:2px 6px; font-size:0.68rem;">✕</button>
                                     </form>
-                                <?php else: ?>
-                                    <span class="badge badge-success">Seen</span>
-                                <?php endif; ?>
+                                </div>
                             </div>
                         </div>
                     <?php endforeach; ?>
@@ -1029,10 +975,12 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
     <?php endif; ?>
 
     <?php if ($msg !== ''): ?>
-        <div class="alert alert-success no-print">
-            Action completed: <strong><?php echo htmlspecialchars($msg); ?></strong>
+        <?php $isErrMsg = strpos($msg, 'error') === 0 || strpos($msg, 'missing') === 0 || strpos($msg, 'invalid') === 0 || $msg === 'not_found'; ?>
+        <div class="alert <?php echo $isErrMsg ? 'alert-danger' : 'alert-success'; ?> no-print">
+            <?php echo $isErrMsg ? 'Action failed:' : 'Action completed:'; ?> <strong><?php echo htmlspecialchars($msg); ?></strong>
             <?php if (!empty($_SESSION['import_summary'])): ?> — <?php echo htmlspecialchars((string)$_SESSION['import_summary']); unset($_SESSION['import_summary']); ?><?php endif; ?>
             <?php if (!empty($_SESSION['last_manual_request_msg'])): ?> — <?php echo htmlspecialchars((string)$_SESSION['last_manual_request_msg']); unset($_SESSION['last_manual_request_msg']); ?><?php endif; ?>
+            <?php if (!empty($_SESSION['last_request_error'])): ?> — <?php echo htmlspecialchars((string)$_SESSION['last_request_error']); unset($_SESSION['last_request_error']); ?><?php endif; ?>
         </div>
     <?php endif; ?>
 
@@ -1329,25 +1277,43 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
     <?php elseif ($tab === 'production'): ?>
         <header>
             <h1>For Production (Bookpaper &amp; Carbonless — Bicutan)</h1>
-            <p>Review production batches routed to Bicutan.</p>
+            <p>Mark items as Done &amp; For Delivery; this updates both production status and the live order status.</p>
         </header>
         <div class="excel-table-card">
             <table class="excel-grid">
                 <thead>
-                    <tr><th>Prod ID</th><th>Batch Ref</th><th>Requesting Branch</th><th>Item</th><th>Qty For Production</th><th>Status</th></tr>
+                    <tr><th>Prod ID</th><th>Batch Ref</th><th>Requesting Branch</th><th>Item</th><th>Qty For Production</th><th>Production Status</th><th>Order Status</th><th>Action</th></tr>
                 </thead>
                 <tbody>
                     <?php if (empty($production_data)): ?>
-                        <tr><td colspan="6" style="text-align:center; color:var(--text-muted); padding:28px;">No items currently For Production.</td></tr>
+                        <tr><td colspan="8" style="text-align:center; color:var(--text-muted); padding:28px;">No items currently For Production.</td></tr>
                     <?php else: ?>
                         <?php foreach ($production_data as $pd): ?>
+                            <?php
+                            $pStat  = (string)($pd['production_status'] ?? 'For Production');
+                            $oStat  = (string)($pd['status'] ?? 'Pending');
+                            $isDone = in_array($pStat, ['Done & For Delivery', 'Ready for Delivery'], true) || $oStat === 'Ready for Delivery';
+                            ?>
                             <tr>
                                 <td><code>#PRD-<?php echo (int)$pd['id']; ?></code></td>
                                 <td><code><?php echo htmlspecialchars((string)($pd['batch_reference'] ?? 'N/A')); ?></code></td>
                                 <td><strong><?php echo htmlspecialchars((string)($pd['source_branch_name'] ?? 'Bicutan')); ?></strong></td>
                                 <td><strong><?php echo htmlspecialchars((string)$pd['item_name']); ?></strong></td>
                                 <td><strong><?php echo number_format((int)($pd['quantity'] ?? 0)); ?></strong></td>
-                                <td><span class="badge badge-warning"><?php echo htmlspecialchars((string)($pd['production_status'] ?? 'For Production')); ?></span></td>
+                                <td><span class="badge <?php echo $isDone ? 'badge-success' : 'badge-warning'; ?>"><?php echo htmlspecialchars($isDone ? 'Done & For Delivery' : $pStat); ?></span></td>
+                                <td><span class="badge <?php echo $isDone ? 'badge-normal' : 'badge-warning'; ?>"><?php echo htmlspecialchars($oStat); ?></span></td>
+                                <td>
+                                    <?php if (!$isDone): ?>
+                                        <form method="POST" style="display:inline;">
+                                            <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
+                                            <input type="hidden" name="action" value="mark_ready_for_delivery">
+                                            <input type="hidden" name="prod_req_id" value="<?php echo (int)$pd['id']; ?>">
+                                            <button type="submit" class="btn btn-success" style="padding:3px 8px; font-size:0.7rem;">Done &amp; For Delivery</button>
+                                        </form>
+                                    <?php else: ?>
+                                        <span class="badge badge-success">Done &amp; For Delivery</span>
+                                    <?php endif; ?>
+                                </td>
                             </tr>
                         <?php endforeach; ?>
                     <?php endif; ?>
@@ -1379,7 +1345,7 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
                                 <td><strong><?php echo htmlspecialchars((string)($sc['requested_by'] ?? '')); ?></strong><?php if (!empty($sc['care_of'])): ?><br><span class="badge-co">c/o <?php echo htmlspecialchars((string)$sc['care_of']); ?></span><?php endif; ?></td>
                                 <td><?php echo !empty($sc['marking']) ? '<span class="badge-mark">' . htmlspecialchars((string)$sc['marking']) . '</span>' : '-'; ?></td>
                                 <td><strong><?php echo number_format((int)($sc['quantity'] ?? 0)); ?></strong></td>
-                                <td><?php echo function_exists('getCountdownBadge') ? getCountdownBadge($sc) : '-'; ?></td>
+                                <td><?php echo getCountdownBadge($sc); ?></td>
                             </tr>
                         <?php endforeach; ?>
                     <?php endif; ?>
@@ -1390,7 +1356,7 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
     <?php elseif ($tab === 'tracking'): ?>
         <header>
             <h1>Shipping &amp; Tracking (3-Stage Workflow)</h1>
-            <p>1) Confirm delivery dates, 2) Ship physical items, 3) Monitor tracking en route.</p>
+            <p>1) Schedule within each order's allowed timeframe, 2) Ship physical items, 3) Confirm Delivered or record Delay reason &amp; redelivery time.</p>
         </header>
         <div class="toolbar" style="justify-content:flex-end;">
             <a href="<?php echo $self; ?>?action=export_shipping_excel" class="btn btn-success">📊 Generate Excel Report</a>
@@ -1410,16 +1376,32 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
                 </div>
                 <div class="excel-table-card">
                     <table class="excel-grid">
-                        <thead><tr><th>Tracking &amp; Date</th><th>Item</th><th style="text-align:center;">Action</th></tr></thead>
+                        <thead><tr><th>Tracking &amp; Window</th><th>Item</th><th>Schedule Date</th></tr></thead>
                         <tbody>
                             <?php if (empty($approved_orders)): ?>
                                 <tr><td colspan="3" style="text-align:center; color:var(--text-muted); padding:20px;">No pending items to schedule.</td></tr>
                             <?php else: ?>
                                 <?php foreach ($approved_orders as $req): ?>
+                                    <?php $tf = getBicutanOrderTimeframe($req); ?>
                                     <tr>
-                                        <td><code>#TRK-<?php echo (int)$req['id']; ?></code><br><small><?php echo !empty($req['target_date']) ? date('M d, Y', strtotime((string)$req['target_date'])) : date('M d, Y', strtotime((string)$req['created_at'])); ?></small></td>
+                                        <td>
+                                            <code>#TRK-<?php echo (int)$req['id']; ?></code><br>
+                                            <small style="color:var(--text-muted);">Allowed: <strong><?php echo htmlspecialchars($tf['min']); ?></strong> to <strong><?php echo htmlspecialchars($tf['max']); ?></strong></small>
+                                        </td>
                                         <td><strong><?php echo htmlspecialchars((string)$req['item_name']); ?></strong> (x<?php echo (int)$req['quantity']; ?>)</td>
-                                        <td style="text-align:center;"><a href="<?php echo $self; ?>?action=schedule_request&id=<?php echo (int)$req['id']; ?>" class="btn btn-warning">Confirm</a></td>
+                                        <td>
+                                            <form method="POST" action="?tab=tracking" style="display:flex; flex-direction:column; gap:4px;">
+                                                <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
+                                                <input type="hidden" name="action" value="schedule_request_custom">
+                                                <input type="hidden" name="req_id" value="<?php echo (int)$req['id']; ?>">
+                                                <input type="date" name="scheduled_date"
+                                                       min="<?php echo htmlspecialchars($tf['min'], ENT_QUOTES, 'UTF-8'); ?>"
+                                                       max="<?php echo htmlspecialchars($tf['max'], ENT_QUOTES, 'UTF-8'); ?>"
+                                                       value="<?php echo htmlspecialchars($tf['min'], ENT_QUOTES, 'UTF-8'); ?>"
+                                                       required style="padding:3px 5px; font-size:0.72rem; border:1px solid var(--border-color); border-radius:4px;">
+                                                <button type="submit" class="btn btn-warning" style="padding:3px 7px; font-size:0.7rem; justify-content:center;">Confirm Schedule</button>
+                                            </form>
+                                        </td>
                                     </tr>
                                 <?php endforeach; ?>
                             <?php endif; ?>
@@ -1439,7 +1421,10 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
                             <?php else: ?>
                                 <?php foreach ($scheduled_orders as $req): ?>
                                     <tr>
-                                        <td><code>#TRK-<?php echo (int)$req['id']; ?></code></td>
+                                        <td>
+                                            <code>#TRK-<?php echo (int)$req['id']; ?></code><br>
+                                            <small>Sched: <strong><?php echo htmlspecialchars((string)($req['scheduled_date'] ?? $req['target_date'] ?? '')); ?></strong></small>
+                                        </td>
                                         <td><strong><?php echo htmlspecialchars((string)$req['item_name']); ?></strong> (x<?php echo (int)$req['quantity']; ?>)</td>
                                         <td style="text-align:center;"><a href="<?php echo $self; ?>?action=ship_request&id=<?php echo (int)$req['id']; ?>" class="btn btn-success">Ship Out</a></td>
                                     </tr>
@@ -1454,15 +1439,31 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
                 <div class="toolbar"><h2 style="color:#0369a1;">🚚 Stage 3: In Transit</h2></div>
                 <div class="excel-table-card">
                     <table class="excel-grid">
-                        <thead><tr><th>Tracking &amp; Status</th><th>Item</th></tr></thead>
+                        <thead><tr><th>Tracking &amp; Status</th><th>Item</th><th>Delivery Confirmation</th></tr></thead>
                         <tbody>
                             <?php if (empty($shipped_orders)): ?>
-                                <tr><td colspan="2" style="text-align:center; color:var(--text-muted); padding:20px;">No shipping records found.</td></tr>
+                                <tr><td colspan="3" style="text-align:center; color:var(--text-muted); padding:20px;">No shipping records found.</td></tr>
                             <?php else: ?>
                                 <?php foreach ($shipped_orders as $req): ?>
+                                    <?php $isDelayed = ((string)($req['status'] ?? '') === 'Delayed'); ?>
                                     <tr>
-                                        <td><code>#TRK-<?php echo (int)$req['id']; ?></code><br><span class="badge badge-success"><?php echo htmlspecialchars((string)($req['status'] ?? '')); ?></span></td>
+                                        <td>
+                                            <code>#TRK-<?php echo (int)$req['id']; ?></code><br>
+                                            <span class="badge <?php echo $isDelayed ? 'badge-danger' : 'badge-normal'; ?>"><?php echo htmlspecialchars((string)($req['status'] ?? 'Shipped')); ?></span>
+                                            <?php if ($isDelayed && !empty($req['delay_reason'])): ?>
+                                                <br><small style="color:#dc2626;">Reason: <?php echo htmlspecialchars((string)$req['delay_reason']); ?></small>
+                                            <?php endif; ?>
+                                            <?php if (!empty($req['redelivery_date'])): ?>
+                                                <br><small style="color:#0369a1;">Redelivery: <strong><?php echo htmlspecialchars((string)$req['redelivery_date']); ?></strong></small>
+                                            <?php endif; ?>
+                                        </td>
                                         <td><strong><?php echo htmlspecialchars((string)$req['item_name']); ?></strong> (x<?php echo (int)$req['quantity']; ?>)</td>
+                                        <td>
+                                            <button type="button" class="btn btn-info" style="padding:4px 8px; font-size:0.72rem;"
+                                                    onclick="openTransitModal(<?php echo (int)$req['id']; ?>, '<?php echo htmlspecialchars((string)$req['item_name'], ENT_QUOTES); ?>', '<?php echo htmlspecialchars((string)($req['delay_reason'] ?? ''), ENT_QUOTES); ?>', '<?php echo htmlspecialchars(str_replace(' ', 'T', substr((string)($req['redelivery_date'] ?? ''), 0, 16)), ENT_QUOTES); ?>')">
+                                                Confirm Status
+                                            </button>
+                                        </td>
                                     </tr>
                                 <?php endforeach; ?>
                             <?php endif; ?>
@@ -1474,8 +1475,8 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
 
     <?php elseif ($tab === 'completed'): ?>
         <header>
-            <h1>Completed &amp; Accepted Items (Makati &amp; Bicutan Hub)</h1>
-            <p>List of approved, scheduled, shipped, ready-for-delivery, or completed transactions.</p>
+            <h1>Completed &amp; Delivered Items (Makati &amp; Bicutan Hub)</h1>
+            <p>Showing only orders that have been confirmed as Completed or Delivered.</p>
         </header>
         <div class="excel-table-card">
             <table class="excel-grid">
@@ -1484,7 +1485,7 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
                 </thead>
                 <tbody>
                     <?php if (empty($completed_orders)): ?>
-                        <tr><td colspan="6" style="text-align:center; color:var(--text-muted); padding:28px;">No completed or approved records yet.</td></tr>
+                        <tr><td colspan="6" style="text-align:center; color:var(--text-muted); padding:28px;">No completed or delivered items yet.</td></tr>
                     <?php else: ?>
                         <?php foreach ($completed_orders as $comp_item): ?>
                             <tr>
@@ -1501,11 +1502,11 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
                                 <td><strong><?php echo number_format((int)($comp_item['quantity'] ?? 0)); ?></strong></td>
                                 <td>
                                     <?php if (!empty($comp_item['approved_by'])): ?><small style="display:block;">✔️ Approved: <strong><?php echo htmlspecialchars((string)$comp_item['approved_by']); ?></strong></small><?php endif; ?>
-                                    <?php if (!empty($comp_item['confirmed_by'])): ?><small style="display:block;">📅 Confirmed: <strong><?php echo htmlspecialchars((string)$comp_item['confirmed_by']); ?></strong></small><?php endif; ?>
+                                    <?php if (!empty($comp_item['confirmed_by'])): ?><small style="display:block;">📅 Scheduled: <strong><?php echo htmlspecialchars((string)$comp_item['confirmed_by']); ?></strong></small><?php endif; ?>
                                     <?php if (!empty($comp_item['shipped_by'])): ?><small style="display:block;">🚚 Shipped: <strong><?php echo htmlspecialchars((string)$comp_item['shipped_by']); ?></strong></small><?php endif; ?>
-                                    <?php if (!empty($comp_item['received_by'])): ?><small style="display:block;">📦 Received: <strong><?php echo htmlspecialchars((string)$comp_item['received_by']); ?></strong></small><?php endif; ?>
+                                    <?php if (!empty($comp_item['received_by'])): ?><small style="display:block;">📦 Delivered By: <strong><?php echo htmlspecialchars((string)$comp_item['received_by']); ?></strong></small><?php endif; ?>
                                 </td>
-                                <td><span class="badge badge-success"><?php echo htmlspecialchars((string)($comp_item['status'] ?? '')); ?></span></td>
+                                <td><span class="badge badge-success"><?php echo htmlspecialchars((string)($comp_item['status'] ?? 'Delivered')); ?></span></td>
                             </tr>
                         <?php endforeach; ?>
                     <?php endif; ?>
@@ -1569,7 +1570,9 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
                     <option value="Approved" <?php echo $q_status === 'Approved' ? 'selected' : ''; ?>>Approved</option>
                     <option value="Scheduled" <?php echo $q_status === 'Scheduled' ? 'selected' : ''; ?>>Scheduled</option>
                     <option value="Shipped" <?php echo $q_status === 'Shipped' ? 'selected' : ''; ?>>Shipped</option>
+                    <option value="Delayed" <?php echo $q_status === 'Delayed' ? 'selected' : ''; ?>>Delayed</option>
                     <option value="Ready for Delivery" <?php echo $q_status === 'Ready for Delivery' ? 'selected' : ''; ?>>Ready for Delivery</option>
+                    <option value="Delivered" <?php echo $q_status === 'Delivered' ? 'selected' : ''; ?>>Delivered</option>
                     <option value="Completed" <?php echo $q_status === 'Completed' ? 'selected' : ''; ?>>Completed</option>
                     <option value="Rejected" <?php echo $q_status === 'Rejected' ? 'selected' : ''; ?>>Rejected</option>
                 </select>
@@ -1595,7 +1598,7 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
                                 <td><?php echo htmlspecialchars((string)($qr['requested_by'] ?? '')); ?></td>
                                 <td><strong><?php echo number_format((int)($qr['quantity'] ?? 0)); ?></strong></td>
                                 <td><span class="badge badge-success"><?php echo htmlspecialchars((string)($qr['status'] ?? '')); ?></span></td>
-                                <td><?php echo function_exists('getCountdownBadge') ? getCountdownBadge($qr) : '-'; ?></td>
+                                <td><?php echo getCountdownBadge($qr); ?></td>
                             </tr>
                         <?php endforeach; ?>
                     <?php endif; ?>
@@ -1713,7 +1716,7 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
 
 </div>
 
-<!-- ORDER QUEUE & HISTORY MODAL (POPUP WHEN CLICKING "ORDERS" ON STOCK LEVELS) -->
+<!-- ORDER QUEUE & HISTORY MODAL -->
 <div id="viewOrdersModal" class="modal">
     <div class="modal-content" style="max-width: 800px;">
         <h3 style="margin-bottom: 5px;">Order Queue &amp; History</h3>
@@ -1820,39 +1823,165 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
     </div>
 </div>
 
-<!-- ADD REQUEST MODAL -->
+<!-- FILE A STOCK REQUEST MODAL (POP-UP WINDOW + MULTI-ITEM SUPPORT) -->
 <div id="addRequestModal" class="modal">
     <div class="modal-content">
         <h3>File a Stock Request</h3>
         <form action="<?php echo $self; ?>" method="POST">
-            <input type="hidden" name="action" value="submit_bulk_request">
+            <input type="hidden" name="action" value="submit_bicutan_request">
             <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
+
             <div class="form-group">
-                <label>Company</label>
-                <select name="company_id">
-                    <option value="">-- Select or enter new below --</option>
-                    <?php foreach ($companies_list as $c): ?>
-                        <option value="<?php echo (int)$c['id']; ?>"><?php echo htmlspecialchars((string)$c['company_name']); ?></option>
+                <label>Branch / Hub Source</label>
+                <select name="source_branch_id">
+                    <?php foreach ($branches_list as $br): ?>
+                        <?php $isBic = (stripos((string)$br['name'], 'bicutan') !== false); ?>
+                        <option value="<?php echo (int)$br['id']; ?>" <?php echo $isBic ? 'selected' : ''; ?>>
+                            <?php echo htmlspecialchars((string)$br['name']); ?>
+                        </option>
                     <?php endforeach; ?>
                 </select>
             </div>
-            <div class="form-group"><label>Or New Company Name</label><input type="text" name="new_company"></div>
+
+            <div id="requestLineItemsContainer">
+                <div class="item-line-card request-line-row">
+                    <div class="form-group">
+                        <label>Request Type</label>
+                        <select name="request_types[]" onchange="toggleRequestRowType(this)">
+                            <option value="STANDARD" selected>Standard Inventory Item</option>
+                            <option value="SPECIAL">Special Cut</option>
+                        </select>
+                    </div>
+
+                    <div class="form-group standard-item-box">
+                        <label>Select Standard Item</label>
+                        <select name="item_ids[]">
+                            <option value="">-- Select Item --</option>
+                            <?php foreach ($items as $it): ?>
+                                <option value="<?php echo (int)$it['id']; ?>">
+                                    [<?php echo htmlspecialchars((string)($it['sku'] ?? 'N/A')); ?>] <?php echo htmlspecialchars((string)$it['item_name']); ?> (Qty: <?php echo (int)$it['quantity']; ?>)
+                                </option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+
+                    <div class="special-item-box" style="display:none;">
+                        <div class="form-group">
+                            <label>Paper / Cut Item Name</label>
+                            <input type="text" name="paper_names[]" placeholder="e.g. Special Cut Bookpaper">
+                        </div>
+                        <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px;">
+                            <div class="form-group"><label>Width</label><input type="number" step="0.01" name="widths[]" placeholder="Width"></div>
+                            <div class="form-group"><label>Height</label><input type="number" step="0.01" name="heights[]" placeholder="Height"></div>
+                            <div class="form-group"><label>Unit</label><input type="text" name="units[]" value="in" placeholder="in / cm"></div>
+                        </div>
+                        <input type="hidden" name="cut_sizes[]" value="">
+                    </div>
+
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label>Quantity</label>
+                        <input type="number" name="quantities[]" min="1" value="1" required>
+                    </div>
+                </div>
+            </div>
+
+            <div style="margin-bottom:14px;">
+                <button type="button" class="btn btn-warning" onclick="addRequestItemRow()">+ Add Another Item</button>
+            </div>
+
             <div class="form-group">
-                <label>Item</label>
-                <select name="item_ids[]" required>
-                    <option value="">-- Select Bicutan Item --</option>
-                    <?php foreach ($items as $it): ?>
-                        <option value="<?php echo (int)$it['id']; ?>">[<?php echo htmlspecialchars((string)($it['sku'] ?? 'N/A')); ?>] <?php echo htmlspecialchars((string)$it['item_name']); ?> (Qty: <?php echo (int)$it['quantity']; ?>)</option>
+                <label>Marking / Handling Tag</label>
+                <select name="global_marking">
+                    <option value="">-- None / Standard --</option>
+                    <?php foreach ($markings_list as $mk): ?>
+                        <option value="<?php echo htmlspecialchars((string)$mk['name'], ENT_QUOTES, 'UTF-8'); ?>">
+                            <?php echo htmlspecialchars((string)$mk['name']); ?>
+                        </option>
                     <?php endforeach; ?>
                 </select>
             </div>
-            <div class="form-group"><label>Marking</label><input type="text" name="global_marking" value="Standard Batch" required></div>
-            <div class="form-group"><label>Priority</label><select name="priority"><option value="Rush">Rush</option><option value="2-3 Days" selected>2-3 Days</option><option value="Willing to Wait">Willing to Wait</option></select></div>
-            <div class="form-group"><label>Target Date</label><input type="date" name="target_date" value="<?php echo date('Y-m-d', strtotime('+3 days')); ?>"></div>
-            <div class="form-group"><label>Quantity</label><input type="number" name="quantities[]" min="1" value="1" required></div>
+
+            <div class="form-group">
+                <label>c/o Salesperson / Account</label>
+                <input type="text" name="care_of" placeholder="e.g. Juan Dela Cruz">
+            </div>
+
+            <div class="form-group">
+                <label>Remarks / Message (Optional)</label>
+                <textarea name="remarks_message" rows="3" placeholder="Enter message or instructions..."></textarea>
+            </div>
+
+            <div class="form-group">
+                <label>Priority Level / Schedule Queue</label>
+                <select name="priority">
+                    <option value="Rush">Rush</option>
+                    <option value="2-3 Days" selected>Standard (Within 2-3 Days)</option>
+                    <option value="Willing to Wait">Willing to Wait</option>
+                </select>
+            </div>
+
+            <div class="form-group">
+                <label>Target / Order Date</label>
+                <input type="date" name="target_date" value="<?php echo date('Y-m-d'); ?>" required>
+            </div>
+
+            <div class="form-group">
+                <label>Requested By (Personnel)</label>
+                <input type="text" name="requested_by" value="<?php echo htmlspecialchars($activePersonnel, ENT_QUOTES, 'UTF-8'); ?>" readonly>
+            </div>
+
+            <div class="form-group">
+                <label>Purpose / Remarks</label>
+                <textarea name="purpose" rows="2" placeholder="e.g. Urgent customer order"></textarea>
+            </div>
+
             <div class="modal-actions">
                 <button type="button" class="btn btn-warning" onclick="closeModal('addRequestModal')">Cancel</button>
                 <button type="submit" class="btn btn-success">Submit Request</button>
+            </div>
+        </form>
+    </div>
+</div>
+
+<!-- IN TRANSIT CONFIRMATION MODAL (DELIVERED OR DELAYED + REDELIVERY DATE/TIME) -->
+<div id="transitResolutionModal" class="modal">
+    <div class="modal-content" style="max-width: 500px;">
+        <h3>Confirm Transit Status</h3>
+        <p style="font-size:0.85rem; color:var(--text-muted); margin-bottom:14px;" id="transitItemLabel"></p>
+        <form action="?tab=tracking" method="POST">
+            <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
+            <input type="hidden" name="action" value="resolve_transit_order">
+            <input type="hidden" name="req_id" id="transit_req_id">
+
+            <div class="form-group">
+                <label>Delivery Outcome</label>
+                <select name="transit_outcome" id="transit_outcome" onchange="toggleTransitDelayFields()">
+                    <option value="delivered">Successfully Delivered</option>
+                    <option value="delayed">Delayed — Reschedule Redelivery</option>
+                </select>
+            </div>
+
+            <div id="deliveredFieldsBox">
+                <div class="form-group">
+                    <label>Manifest / Delivery Reference (Optional)</label>
+                    <input type="text" name="manifesting_code" placeholder="e.g. DR-2026-001">
+                </div>
+            </div>
+
+            <div id="delayedFieldsBox" style="display:none;">
+                <div class="form-group">
+                    <label>Reason for Delay</label>
+                    <textarea name="delay_reason" id="transit_delay_reason" rows="2" placeholder="e.g. Heavy traffic / Truck breakdown / Customer rescheduled"></textarea>
+                </div>
+                <div class="form-group">
+                    <label>New Redelivery Date &amp; Time</label>
+                    <input type="datetime-local" name="redelivery_date" id="transit_redelivery_date">
+                </div>
+            </div>
+
+            <div class="modal-actions">
+                <button type="button" class="btn btn-warning" onclick="closeModal('transitResolutionModal')">Cancel</button>
+                <button type="submit" class="btn btn-success">Save Status</button>
             </div>
         </form>
     </div>
@@ -1950,6 +2079,54 @@ function filterStockList() {
         tr.style.display = tr.textContent.toLowerCase().includes(filter) ? '' : 'none';
     });
 }
+function toggleRequestRowType(selectEl) {
+    const card = selectEl.closest('.request-line-row');
+    if (!card) return;
+    const isSpecial = selectEl.value === 'SPECIAL';
+    card.querySelector('.standard-item-box').style.display = isSpecial ? 'none' : 'block';
+    card.querySelector('.special-item-box').style.display = isSpecial ? 'block' : 'none';
+}
+function addRequestItemRow() {
+    const container = document.getElementById('requestLineItemsContainer');
+    const firstRow = container.querySelector('.request-line-row');
+    if (!firstRow) return;
+    const clone = firstRow.cloneNode(true);
+    clone.querySelectorAll('input').forEach(inp => {
+        if (inp.name === 'quantities[]') inp.value = '1';
+        else if (inp.name === 'units[]') inp.value = 'in';
+        else inp.value = '';
+    });
+    clone.querySelectorAll('select').forEach(sel => {
+        if (sel.name === 'request_types[]') {
+            sel.value = 'STANDARD';
+            toggleRequestRowType(sel);
+        } else {
+            sel.selectedIndex = 0;
+        }
+    });
+    const removeBtn = document.createElement('button');
+    removeBtn.type = 'button';
+    removeBtn.className = 'btn btn-danger';
+    removeBtn.style.cssText = 'padding:3px 8px; font-size:0.72rem; margin-bottom:8px;';
+    removeBtn.textContent = 'Remove Item';
+    removeBtn.onclick = () => clone.remove();
+    clone.prepend(removeBtn);
+    container.appendChild(clone);
+}
+function openTransitModal(id, name, delayReason, redeliveryDt) {
+    document.getElementById('transit_req_id').value = id;
+    document.getElementById('transitItemLabel').textContent = 'Order #TRK-' + id + ' — ' + name;
+    document.getElementById('transit_outcome').value = delayReason ? 'delayed' : 'delivered';
+    document.getElementById('transit_delay_reason').value = delayReason || '';
+    document.getElementById('transit_redelivery_date').value = redeliveryDt || '';
+    toggleTransitDelayFields();
+    openModal('transitResolutionModal');
+}
+function toggleTransitDelayFields() {
+    const isDelayed = document.getElementById('transit_outcome').value === 'delayed';
+    document.getElementById('delayedFieldsBox').style.display = isDelayed ? 'block' : 'none';
+    document.getElementById('deliveredFieldsBox').style.display = isDelayed ? 'none' : 'block';
+}
 function updateLiveCountdowns() {
     document.querySelectorAll('.live-countdown').forEach(el => {
         const target = new Date(el.getAttribute('data-target')).getTime();
@@ -2005,7 +2182,7 @@ window.addEventListener('DOMContentLoaded', updateLiveCountdowns);
         bicutanRemaining = Math.max(0, bicutanRemaining - 1);
         if (badge) badge.textContent = String(bicutanRemaining);
         if (bicutanRemaining <= 0) {
-            window.location.replace('bicutan_backend.php?action=timeout_logout');
+            (window.top || window).location.replace('bicutan_backend.php?action=timeout_logout');
         }
     }, 1000);
 })();

@@ -93,9 +93,7 @@ if (!function_exists('enforceBicutanThirtySecondTimeout')) {
                 );
             }
             session_destroy();
-            session_start();
-            header('Location: ' . $loginRedirect);
-            exit;
+
         }
 
         $_SESSION['bicutan_last_activity'] = $now;
