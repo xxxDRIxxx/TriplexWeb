@@ -7,8 +7,20 @@ if (session_status() === PHP_SESSION_NONE) {
 
 require_once __DIR__ . '/../config/db.php';
 require_once __DIR__ . '/../includes/auth.php';
+if (file_exists(__DIR__ . '/../includes/portal_helpers.php')) {
+    require_once __DIR__ . '/../includes/portal_helpers.php';
+}
 
 if (isset($_GET['action']) && $_GET['action'] === 'logout') {
+    try {
+        if (function_exists('getDbConnection') && function_exists('logSecurityEvent')) {
+            $pdoLog = getDbConnection();
+            logSecurityEvent($pdoLog, 'LOGOUT', 'User logged out from Makati login.');
+        }
+    } catch (Throwable $ex) {
+        error_log('Makati login logout log error: ' . $ex->getMessage());
+    }
+
     $_SESSION = [];
     if (ini_get('session.use_cookies')) {
         $params = session_get_cookie_params();
@@ -22,17 +34,23 @@ if (isset($_GET['action']) && $_GET['action'] === 'logout') {
             (bool)$params['httponly']
         );
     }
-    session_destroy();
+    if (session_status() === PHP_SESSION_ACTIVE) {
+        session_destroy();
+    }
     header('Location: ../index.php');
     exit;
 }
 
-$isGlobal  = !empty($_SESSION['user_id']) && isGlobalRole();
-$branchId  = isset($_SESSION['branch_id']) ? (int)$_SESSION['branch_id'] : 0;
-$branchStr = strtolower(trim((string)($_SESSION['branch'] ?? '')));
+$isGlobal = (!empty($_SESSION['user_id']) || !empty($_SESSION['logged_in'])) && isGlobalRole();
+$branchId = isset($_SESSION['branch_id']) ? (int)$_SESSION['branch_id'] : 0;
+$rawSessBranch = $_SESSION['branch'] ?? '';
+if (is_array($rawSessBranch)) {
+    $rawSessBranch = $rawSessBranch['name'] ?? $rawSessBranch['branch_name'] ?? '';
+}
+$branchStr = strtolower(trim((string)$rawSessBranch));
 
-if (!empty($_SESSION['user_id']) && ($isGlobal || $branchId === 1 || $branchStr === 'makati')) {
-    header('Location: Makati.php');
+if ((!empty($_SESSION['user_id']) || !empty($_SESSION['logged_in'])) && ($isGlobal || $branchId === 1 || strpos($branchStr, 'makati') !== false)) {
+    header('Location: makati_front.php');
     exit;
 }
 
@@ -42,6 +60,10 @@ $success = '';
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     try {
         $pdo = getDbConnection();
+        if (function_exists('ensurePortalSchema')) {
+            ensurePortalSchema($pdo);
+        }
+
         $formType = (string)($_POST['form_type'] ?? '');
 
         if ($formType === 'register') {
@@ -97,6 +119,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         ]);
                     }
 
+                    if (function_exists('logSecurityEvent')) {
+                        logSecurityEvent($pdo, 'REGISTER_ACCOUNT', "Registered pending Makati user '{$reg_username}'", null, $reg_username, $reg_role, $reg_branch);
+                    }
+
                     $success = 'Account successfully created! Please wait for IT Department approval before you can log in.';
                 }
             }
@@ -106,49 +132,74 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             $stmt = $pdo->prepare('SELECT TOP (1) * FROM dbo.users WHERE username = :username');
             $stmt->execute([':username' => $username]);
-            $user = $stmt->fetch();
+            $user = $stmt->fetch(PDO::FETCH_ASSOC);
 
             if ($user) {
                 $roleVal       = (string)($user['role'] ?? $user['role_name'] ?? 'User');
                 $userIsGlobal  = isGlobalRole($roleVal);
                 $userBranchId  = isset($user['branch_id']) && $user['branch_id'] !== null ? (int)$user['branch_id'] : null;
-                $userBranchStr = strtolower(trim((string)($user['branch'] ?? '')));
+                $rawUserBranch = $user['branch'] ?? '';
+                if (is_array($rawUserBranch)) {
+                    $rawUserBranch = $rawUserBranch['name'] ?? $rawUserBranch['branch_name'] ?? '';
+                }
+                $userBranchStr = strtolower(trim((string)$rawUserBranch));
 
-                $canAccessMakati = $userIsGlobal || ($userBranchId === 1) || ($userBranchStr === 'makati');
+                $canAccessMakati = $userIsGlobal || ($userBranchId === 1) || (strpos($userBranchStr, 'makati') !== false);
 
                 if (!$canAccessMakati) {
                     $error = 'This account is not assigned to the Makati branch.';
+                    if (function_exists('logSecurityEvent')) {
+                        logSecurityEvent($pdo, 'LOGIN_FAILED', "Unauthorized Makati login attempt by '{$username}'", (int)$user['id'], $username, $roleVal, (string)$rawUserBranch);
+                    }
                 } elseif (isset($user['is_approved']) && (int)$user['is_approved'] === 0) {
                     $error = 'Access Denied: Your account is still pending approval from the IT Department.';
+                    if (function_exists('logSecurityEvent')) {
+                        logSecurityEvent($pdo, 'LOGIN_FAILED', "Unapproved Makati login attempt by '{$username}'", (int)$user['id'], $username, $roleVal, (string)$rawUserBranch);
+                    }
                 } elseif (isset($user['is_active']) && (int)$user['is_active'] === 0) {
                     $error = 'Access Denied: This account is inactive.';
+                    if (function_exists('logSecurityEvent')) {
+                        logSecurityEvent($pdo, 'LOGIN_FAILED', "Inactive Makati login attempt by '{$username}'", (int)$user['id'], $username, $roleVal, (string)$rawUserBranch);
+                    }
                 } elseif (password_verify($password, (string)($user['password_hash'] ?? ''))) {
                     session_regenerate_id(true);
                     $fullName = trim((string)($user['firstname'] ?? '') . ' ' . (string)($user['lastname'] ?? ''));
                     if ($fullName === '') {
                         $fullName = (string)($user['name'] ?? $username);
                     }
+                    $finalBranch = $rawUserBranch !== '' ? (string)$rawUserBranch : 'makati';
 
                     $_SESSION['logged_in'] = true;
                     $_SESSION['user_id']   = (int)$user['id'];
                     $_SESSION['username']  = (string)$user['username'];
                     $_SESSION['full_name'] = $fullName;
-                    $_SESSION['branch_id'] = $userBranchId;
-                    $_SESSION['branch']    = (string)($user['branch'] ?? 'makati');
+                    $_SESSION['branch_id'] = $userBranchId ?? 1;
+                    $_SESSION['branch']    = $finalBranch;
                     $_SESSION['name']      = (string)($user['firstname'] ?? $fullName);
                     $_SESSION['role']      = $roleVal;
                     $_SESSION['role_name'] = $roleVal;
 
-                    header('Location: Makati.php');
+                    if (function_exists('logSecurityEvent')) {
+                        logSecurityEvent($pdo, 'LOGIN_SUCCESS', "Logged in to Makati Hub as '{$username}'", (int)$user['id'], (string)$user['username'], $roleVal, $finalBranch);
+                    }
+
+                    header('Location: makati_front.php');
                     exit;
                 } else {
                     $error = 'Invalid password.';
+                    if (function_exists('logSecurityEvent')) {
+                        logSecurityEvent($pdo, 'LOGIN_FAILED', "Invalid password for Makati user '{$username}'", (int)$user['id'], $username, $roleVal, (string)$rawUserBranch);
+                    }
                 }
             } else {
                 $error = 'No account found with that username.';
+                if (function_exists('logSecurityEvent')) {
+                    logSecurityEvent($pdo, 'LOGIN_FAILED', "Unknown Makati username '{$username}'", null, $username, 'User', 'makati');
+                }
             }
         }
     } catch (Throwable $e) {
+        error_log('Makati login error: ' . $e->getMessage());
         $error = 'Database error: ' . $e->getMessage();
     }
 }

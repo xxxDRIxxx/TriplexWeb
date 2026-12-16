@@ -5,10 +5,19 @@ if (session_status() === PHP_SESSION_NONE) {
     session_start();
 }
 
+function itNormalizeBranch(mixed $val): string
+{
+    if (is_array($val)) {
+        $val = $val['name'] ?? $val['branch_name'] ?? '';
+    }
+    return trim((string)$val);
+}
+
 $sessionRole   = strtolower(trim((string)($_SESSION['role'] ?? $_SESSION['role_name'] ?? '')));
 $isAllowedRole = in_array($sessionRole, ['admin', 'it support', 'it', 'it supp', 'administrator'], true);
+$isAuthedUser  = !empty($_SESSION['logged_in']) || !empty($_SESSION['user_id']);
 
-if (empty($_SESSION['logged_in']) || !$isAllowedRole) {
+if (!$isAuthedUser || !$isAllowedRole) {
     header('Location: ../index.php?msg=unauthorized');
     exit;
 }
@@ -37,6 +46,41 @@ try {
 ensurePortalSchema($pdo);
 ensureNotificationSchema($pdo);
 
+// Ensure dbo.security_logs exists with all expected columns
+$pdo->exec("
+    IF OBJECT_ID('dbo.security_logs', 'U') IS NULL
+    BEGIN
+        CREATE TABLE dbo.security_logs (
+            id BIGINT IDENTITY(1,1) PRIMARY KEY,
+            user_id INT NULL,
+            username NVARCHAR(150) NULL,
+            user_role NVARCHAR(100) NULL,
+            branch_name NVARCHAR(100) NULL,
+            event_type NVARCHAR(100) NOT NULL,
+            description NVARCHAR(1000) NOT NULL,
+            ip_address NVARCHAR(64) NULL,
+            user_agent NVARCHAR(255) NULL,
+            created_at DATETIME2 NOT NULL DEFAULT SYSDATETIME()
+        );
+    END
+");
+foreach ([
+    ['user_id', 'INT NULL'],
+    ['username', 'NVARCHAR(150) NULL'],
+    ['user_role', 'NVARCHAR(100) NULL'],
+    ['branch_name', 'NVARCHAR(100) NULL'],
+    ['event_type', 'NVARCHAR(100) NOT NULL'],
+    ['description', 'NVARCHAR(1000) NOT NULL'],
+    ['ip_address', 'NVARCHAR(64) NULL'],
+    ['user_agent', 'NVARCHAR(255) NULL'],
+    ['created_at', 'DATETIME2 NOT NULL DEFAULT SYSDATETIME()'],
+] as [$sCol, $sDef]) {
+    $pdo->exec("
+        IF COL_LENGTH('dbo.security_logs', '{$sCol}') IS NULL
+            ALTER TABLE dbo.security_logs ADD [{$sCol}] {$sDef};
+    ");
+}
+
 // Ensure optional user columns exist in dbo.users using T-SQL COL_LENGTH checks
 $userColChecks = [
     'firstname'   => 'NVARCHAR(100) NULL',
@@ -57,6 +101,269 @@ foreach ($userColChecks as $col => $def) {
     ");
 }
 
+// Ensure latest catalog columns exist on dbo.companies and dbo.items
+foreach ([
+    ['dbo.companies', 'external_customer_id', 'INT NULL'],
+    ['dbo.companies', 'shipping_address', 'NVARCHAR(500) NULL'],
+    ['dbo.companies', 'branch_id', 'INT NULL'],
+    ['dbo.companies', 'created_by', 'NVARCHAR(120) NULL'],
+    ['dbo.items', 'external_item_id', 'INT NULL'],
+    ['dbo.items', 'sku', 'NVARCHAR(100) NULL'],
+    ['dbo.items', 'category_id', 'INT NULL'],
+    ['dbo.items', 'branch_id', 'INT NULL'],
+    ['dbo.items', 'quantity', 'INT NOT NULL DEFAULT 0'],
+    ['dbo.items', 'reserved_qty', 'INT NOT NULL DEFAULT 0'],
+    ['dbo.items', 'safety_stock', 'INT NOT NULL DEFAULT 15'],
+    ['dbo.items', 'updated_at', 'DATETIME2 NOT NULL DEFAULT SYSDATETIME()'],
+] as [$cTbl, $cCol, $cDef]) {
+    $pdo->exec("
+        IF OBJECT_ID('{$cTbl}', 'U') IS NOT NULL AND COL_LENGTH('{$cTbl}', '{$cCol}') IS NULL
+            ALTER TABLE {$cTbl} ADD [{$cCol}] {$cDef};
+    ");
+}
+
+function itWriteSecurityLog(PDO $pdo, string $eventType, string $description, string $branchOverride = ''): void
+{
+    try {
+        $uid   = isset($_SESSION['user_id']) ? (int)$_SESSION['user_id'] : null;
+        $uname = (string)($_SESSION['username'] ?? $_SESSION['name'] ?? 'it_admin');
+        $urole = (string)($_SESSION['role'] ?? $_SESSION['role_name'] ?? 'IT Support');
+        $ubr   = $branchOverride !== '' ? $branchOverride : itNormalizeBranch($_SESSION['branch'] ?? 'IT');
+        $ip    = (string)($_SERVER['REMOTE_ADDR'] ?? '');
+        $ua    = substr((string)($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 250);
+
+        $stmt = $pdo->prepare(
+            "INSERT INTO dbo.security_logs
+             (user_id, username, user_role, branch_name, event_type, description, ip_address, user_agent, created_at)
+             VALUES (:uid, :uname, :urole, :ubr, :etype, :descr, :ip, :ua, SYSDATETIME())"
+        );
+        $stmt->execute([
+            ':uid'   => $uid,
+            ':uname' => substr($uname, 0, 150),
+            ':urole' => substr($urole, 0, 100),
+            ':ubr'   => substr($ubr, 0, 100),
+            ':etype' => substr($eventType, 0, 100),
+            ':descr' => substr($description, 0, 1000),
+            ':ip'    => substr($ip, 0, 64),
+            ':ua'    => $ua,
+        ]);
+    } catch (Throwable $ex) {
+        error_log('ITtriplex security log error: ' . $ex->getMessage());
+        $_SESSION['security_log_warning'] = $ex->getMessage();
+    }
+}
+
+function itImportLatestCatalog(PDO $pdo, string $rawAction, int $targetBranchId, string $targetBranchName, int $defaultQty = 0): ?string
+{
+    $act = strtolower(trim($rawAction));
+    $actor = (string)($_SESSION['full_name'] ?? $_SESSION['name'] ?? $_SESSION['username'] ?? 'IT Support');
+
+    if (in_array($act, ['import_company_customer', 'import_companies_excel', 'import_companies'], true)) {
+        $f = null;
+        foreach (['company_customer_file', 'customer_excel', 'import_file', 'file'] as $k) {
+            if (!empty($_FILES[$k]['tmp_name'])) {
+                $f = $_FILES[$k];
+                break;
+            }
+        }
+        if ($f === null || (int)($f['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+            $_SESSION['import_error_detail'] = 'No valid company/customer spreadsheet file uploaded.';
+            return 'error_upload';
+        }
+
+        try {
+            $rows = parseImportRows((string)$f['tmp_name'], (string)$f['name']);
+        } catch (Throwable $e) {
+            $_SESSION['import_error_detail'] = $e->getMessage();
+            return 'error_parser';
+        }
+        if (empty($rows)) {
+            $_SESSION['import_error_detail'] = 'Uploaded company/customer file is empty.';
+            return 'error_empty_file';
+        }
+
+        $nameHeaders = ['CustomerName', 'customer_name', 'customer name', 'CompanyName', 'company_name', 'company name', 'Company', 'Customer', 'Name'];
+        $idHeaders   = ['CustomerID', 'customer_id', 'customer id', 'CompanyID', 'company_id', 'ID'];
+        $addrHeaders = ['ShippingAddress', 'shipping_address', 'shipping address', 'Address', 'address'];
+
+        if (!hasMatchingHeader($rows[0], $nameHeaders)) {
+            $_SESSION['import_error_detail'] = 'Missing CustomerName / CompanyName column. Found: ' . implode(', ', array_keys($rows[0]));
+            return 'error_wrong_columns';
+        }
+
+        $existing = [];
+        foreach ($pdo->query('SELECT LOWER(LTRIM(RTRIM(company_name))) FROM dbo.companies')->fetchAll(PDO::FETCH_COLUMN) as $en) {
+            $existing[(string)$en] = true;
+        }
+
+        $ins = $pdo->prepare(
+            'INSERT INTO dbo.companies (external_customer_id, company_name, shipping_address, branch_id, created_by, created_at)
+             VALUES (:ext_id, :cname, :saddr, :bid, :cby, SYSDATETIME())'
+        );
+
+        $added = 0;
+        $skipped = 0;
+        $pdo->beginTransaction();
+        try {
+            foreach ($rows as $r) {
+                $cName = substr(trim(pickRowValue($r, $nameHeaders)), 0, 250);
+                if ($cName === '' || $cName === '.' || preg_match('/^\d+$/', $cName)) {
+                    $skipped++;
+                    continue;
+                }
+                $key = strtolower($cName);
+                if (isset($existing[$key])) {
+                    $skipped++;
+                    continue;
+                }
+                $extRaw  = trim(pickRowValue($r, $idHeaders));
+                $addrRaw = trim(pickRowValue($r, $addrHeaders));
+                $ins->execute([
+                    ':ext_id' => ($extRaw !== '' && is_numeric($extRaw)) ? (int)$extRaw : null,
+                    ':cname'  => $cName,
+                    ':saddr'  => $addrRaw !== '' ? substr($addrRaw, 0, 495) : null,
+                    ':bid'    => $targetBranchId > 0 ? $targetBranchId : null,
+                    ':cby'    => substr($actor, 0, 120),
+                ]);
+                $existing[$key] = true;
+                $added++;
+            }
+            $pdo->commit();
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            $_SESSION['import_error_detail'] = $e->getMessage();
+            return 'error_import';
+        }
+
+        $_SESSION['import_summary'] = "Companies ({$targetBranchName}): {$added} added, {$skipped} skipped.";
+        itWriteSecurityLog($pdo, 'IMPORT_COMPANY_CUSTOMER', "Imported {$added} companies (skipped {$skipped}) to {$targetBranchName}", $targetBranchName);
+        return 'import_success';
+    }
+
+    if (in_array($act, ['import_inventory_file', 'import_items_excel', 'import_inventory'], true)) {
+        $f = null;
+        foreach (['inventory_import_file', 'item_excel', 'import_file', 'file'] as $k) {
+            if (!empty($_FILES[$k]['tmp_name'])) {
+                $f = $_FILES[$k];
+                break;
+            }
+        }
+        if ($f === null || (int)($f['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+            $_SESSION['import_error_detail'] = 'No valid inventory spreadsheet file uploaded.';
+            return 'error_upload';
+        }
+
+        try {
+            $rows = parseImportRows((string)$f['tmp_name'], (string)$f['name']);
+        } catch (Throwable $e) {
+            $_SESSION['import_error_detail'] = $e->getMessage();
+            return 'error_parser';
+        }
+        if (empty($rows)) {
+            $_SESSION['import_error_detail'] = 'Uploaded inventory file is empty.';
+            return 'error_empty_file';
+        }
+
+        $descHeaders = ['InventoryItemDescription', 'inventory_item_description', 'ItemDescription', 'item_description', 'ItemName', 'item_name', 'Description', 'Name'];
+        $idHeaders   = ['InventoryItemID', 'inventory_item_id', 'ItemID', 'item_id', 'SKU', 'sku', 'ID'];
+        $catHeaders  = ['InventoryCategoryID', 'inventory_category_id', 'CategoryID', 'category_id'];
+        $qtyHeaders  = ['Quantity', 'quantity', 'Qty', 'qty', 'Stock', 'stock'];
+
+        if (!hasMatchingHeader($rows[0], $descHeaders)) {
+            $_SESSION['import_error_detail'] = 'Missing InventoryItemDescription column. Found: ' . implode(', ', array_keys($rows[0]));
+            return 'error_wrong_columns';
+        }
+
+        $existingItems = [];
+        $existingSkus  = [];
+        foreach ($pdo->query("SELECT LOWER(LTRIM(RTRIM(item_name))) AS nm, LOWER(COALESCE(sku, '')) AS sk, branch_id FROM dbo.items")->fetchAll(PDO::FETCH_ASSOC) as $dbR) {
+            $bKey = ($dbR['branch_id'] !== null ? (int)$dbR['branch_id'] : 0) . '|' . (string)$dbR['nm'];
+            $existingItems[$bKey] = true;
+            if ((string)$dbR['sk'] !== '') {
+                $existingSkus[(string)$dbR['sk']] = true;
+            }
+        }
+
+        $prefix = strtoupper(substr(preg_replace('/[^A-Za-z]/', '', $targetBranchName) ?: 'BR', 0, 3));
+        $ins = $pdo->prepare(
+            'INSERT INTO dbo.items (external_item_id, sku, item_name, category_id, branch_id, quantity, reserved_qty, safety_stock, updated_at)
+             VALUES (:ext_id, :sku, :iname, :cat_id, :bid, :qty, 0, 15, SYSDATETIME())'
+        );
+
+        $added = 0;
+        $skipped = 0;
+        $insertedIds = [];
+        $pdo->beginTransaction();
+        try {
+            foreach ($rows as $r) {
+                $desc = substr(trim(pickRowValue($r, $descHeaders)), 0, 250);
+                if ($desc === '' || preg_match('/^\d+$/', $desc)) {
+                    $skipped++;
+                    continue;
+                }
+                $key = ($targetBranchId > 0 ? $targetBranchId : 0) . '|' . strtolower($desc);
+                if (isset($existingItems[$key])) {
+                    $skipped++;
+                    continue;
+                }
+
+                $extRaw = trim(pickRowValue($r, $idHeaders));
+                $catRaw = trim(pickRowValue($r, $catHeaders));
+                $qtyRaw = trim(pickRowValue($r, $qtyHeaders));
+
+                $extId  = ($extRaw !== '' && is_numeric($extRaw)) ? (int)$extRaw : null;
+                $catId  = ($catRaw !== '' && is_numeric($catRaw)) ? (int)$catRaw : 2;
+                $rowQty = ($qtyRaw !== '' && is_numeric($qtyRaw)) ? max(0, (int)$qtyRaw) : max(0, $defaultQty);
+                $sku    = $extId !== null
+                    ? ($prefix . '-' . $extId)
+                    : ($prefix . '-' . strtoupper(substr(bin2hex(random_bytes(3)), 0, 6)));
+
+                if (isset($existingSkus[strtolower($sku)])) {
+                    $sku = $sku . '-' . strtoupper(substr(bin2hex(random_bytes(2)), 0, 4));
+                }
+
+                $ins->execute([
+                    ':ext_id' => $extId,
+                    ':sku'    => substr($sku, 0, 95),
+                    ':iname'  => $desc,
+                    ':cat_id' => $catId,
+                    ':bid'    => $targetBranchId > 0 ? $targetBranchId : null,
+                    ':qty'    => $rowQty,
+                ]);
+
+                $newId = (int)($pdo->lastInsertId() ?: 0);
+                if ($newId > 0) {
+                    $insertedIds[] = $newId;
+                }
+                $existingItems[$key] = true;
+                $existingSkus[strtolower($sku)] = true;
+                $added++;
+            }
+            $pdo->commit();
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            $_SESSION['import_error_detail'] = $e->getMessage();
+            return 'error_import';
+        }
+
+        if (function_exists('checkAndNotifyLowStock')) {
+            foreach ($insertedIds as $iid) {
+                checkAndNotifyLowStock($pdo, $iid);
+            }
+        }
+
+        $_SESSION['import_summary'] = "Inventory ({$targetBranchName}): {$added} added, {$skipped} skipped.";
+        itWriteSecurityLog($pdo, 'IMPORT_INVENTORY', "Imported {$added} items (skipped {$skipped}) to {$targetBranchName}", $targetBranchName);
+        return 'import_success';
+    }
+
+    return null;
+}
+
 $tab          = isset($_GET['tab']) ? (string)$_GET['tab'] : 'pending';
 $msg          = isset($_GET['msg']) ? (string)$_GET['msg'] : '';
 $search_query = isset($_GET['q']) ? trim((string)$_GET['q']) : '';
@@ -66,9 +373,6 @@ $makatiBranchId  = getBranchIdByName($pdo, 'Makati');
 $bicutanBranchId = getBranchIdByName($pdo, 'Bicutan');
 $currentUserId   = isset($_SESSION['user_id']) ? (int)$_SESSION['user_id'] : null;
 
-// =========================================================
-// POST ACTIONS (USER APPROVAL, CREATE, EDIT, DELETE, MANIFEST, CATALOG, NOTIFICATIONS)
-// =========================================================
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!hash_equals((string)$_SESSION['csrf_token'], (string)($_POST['csrf_token'] ?? ''))) {
         die('Invalid CSRF token.');
@@ -76,7 +380,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     $action = trim((string)($_POST['action'] ?? ''));
 
-    // 1. Mark notification as SEEN (un-highlighted, kept in notifications list)
     if ($action === 'mark_seen' || $action === 'dismiss_notification') {
         $notifId = (int)($_POST['notif_id'] ?? 0);
         if ($notifId > 0) {
@@ -92,32 +395,29 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         exit;
     }
 
-    // 2. Approve pending account
     if ($action === 'approve_user') {
         $uid = (int)($_POST['user_id'] ?? 0);
         if ($uid > 0) {
             $stmt = $pdo->prepare('UPDATE dbo.users SET is_approved = 1, is_active = 1 WHERE id = :id');
             $stmt->execute([':id' => $uid]);
-            logSecurityEvent($pdo, 'APPROVE_USER', "Approved pending user account #{$uid}");
+            itWriteSecurityLog($pdo, 'APPROVE_USER', "Approved pending user account #{$uid}");
         }
         header('Location: ?tab=pending&msg=user_approved');
         exit;
     }
 
-    // 3. Reject / delete account
     if ($action === 'reject_user' || $action === 'delete_user') {
         $uid = (int)($_POST['user_id'] ?? 0);
         $retTab = (string)($_POST['return_tab'] ?? 'pending');
         if ($uid > 0 && $uid !== (int)($_SESSION['user_id'] ?? 0)) {
             $stmt = $pdo->prepare('DELETE FROM dbo.users WHERE id = :id');
             $stmt->execute([':id' => $uid]);
-            logSecurityEvent($pdo, 'DELETE_USER', "Removed user account #{$uid}");
+            itWriteSecurityLog($pdo, 'DELETE_USER', "Removed user account #{$uid}");
         }
         header('Location: ?tab=' . urlencode($retTab) . '&msg=user_deleted');
         exit;
     }
 
-    // 4. Create new account directly in IT-Triplex
     if ($action === 'create_user') {
         $firstname = trim((string)($_POST['firstname'] ?? ''));
         $lastname  = trim((string)($_POST['lastname'] ?? ''));
@@ -125,7 +425,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $username  = trim((string)($_POST['username'] ?? ''));
         $password  = (string)($_POST['password'] ?? '');
         $roleVal   = trim((string)($_POST['role'] ?? 'Operations'));
-        $branchVal = trim((string)($_POST['branch'] ?? 'Makati'));
+        $branchVal = itNormalizeBranch($_POST['branch'] ?? 'Makati');
         $fullName  = trim($firstname . ' ' . $lastname);
         $branchId  = getBranchIdByName($pdo, $branchVal);
 
@@ -161,19 +461,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             ':bid'   => $branchId,
         ]);
 
-        logSecurityEvent($pdo, 'CREATE_USER', "Created user '{$username}' ({$roleVal} - {$branchVal})");
+        itWriteSecurityLog($pdo, 'CREATE_USER', "Created user '{$username}' ({$roleVal} - {$branchVal})", $branchVal);
         header('Location: ?tab=viewAll&msg=user_created');
         exit;
     }
 
-    // 5. Edit existing user account
     if ($action === 'update_user') {
         $uid       = (int)($_POST['user_id'] ?? 0);
         $firstname = trim((string)($_POST['firstname'] ?? ''));
         $lastname  = trim((string)($_POST['lastname'] ?? ''));
         $email     = trim((string)($_POST['email'] ?? ''));
         $roleVal   = trim((string)($_POST['role'] ?? 'Operations'));
-        $branchVal = trim((string)($_POST['branch'] ?? 'Makati'));
+        $branchVal = itNormalizeBranch($_POST['branch'] ?? 'Makati');
         $newPass   = (string)($_POST['password'] ?? '');
         $retTab    = (string)($_POST['return_tab'] ?? 'viewAll');
         $fullName  = trim($firstname . ' ' . $lastname);
@@ -219,13 +518,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     ':id'    => $uid,
                 ]);
             }
-            logSecurityEvent($pdo, 'UPDATE_USER', "Updated user #{$uid} ({$fullName}, {$roleVal}, {$branchVal})");
+            itWriteSecurityLog($pdo, 'UPDATE_USER', "Updated user #{$uid} ({$fullName}, {$roleVal}, {$branchVal})", $branchVal);
         }
         header('Location: ?tab=' . urlencode($retTab) . '&msg=user_updated');
         exit;
     }
 
-    // 6. Edit / Override Manifest ID
     if ($action === 'update_manifest') {
         $reqId = (int)($_POST['req_id'] ?? 0);
         $code  = trim((string)($_POST['manifesting_code'] ?? ''));
@@ -239,25 +537,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                  WHERE id = :id"
             );
             $stmt->execute([':code' => $code, ':id' => $reqId]);
-            logSecurityEvent($pdo, 'OVERRIDE_MANIFEST', "Updated Manifest ID on request #{$reqId} to '{$code}'");
+            itWriteSecurityLog($pdo, 'OVERRIDE_MANIFEST', "Updated Manifest ID on request #{$reqId} to '{$code}'");
         }
         header('Location: ?tab=manifest&msg=manifest_updated');
         exit;
     }
 
-    // 7. Catalog Single Add / Excel-CSV Import
-    $targetBranchName = trim((string)($_POST['target_branch_name'] ?? 'Bicutan'));
-    $targetBranchId   = getBranchIdByName($pdo, $targetBranchName);
-    $catalogResult = handleCatalogImportAndAdd($pdo, $targetBranchId, $targetBranchName);
-    if ($catalogResult !== null) {
-        header('Location: ?tab=catalog&msg=' . urlencode($catalogResult));
-        exit;
+    if (!empty($_POST['catalog_action'])) {
+        $targetBranchName = itNormalizeBranch($_POST['target_branch_name'] ?? 'Bicutan');
+        if ($targetBranchName === '') {
+            $targetBranchName = 'Bicutan';
+        }
+        $targetBranchId = getBranchIdByName($pdo, $targetBranchName);
+        $defQty         = (int)($_POST['default_import_qty'] ?? $_POST['default_qty'] ?? 0);
+        $catalogResult  = itImportLatestCatalog($pdo, (string)$_POST['catalog_action'], $targetBranchId, $targetBranchName, $defQty);
+        if ($catalogResult !== null) {
+            header('Location: ?tab=catalog&msg=' . urlencode($catalogResult));
+            exit;
+        }
     }
 }
 
-// =========================================================
-// DATA QUERIES FOR ALL TABS
-// =========================================================
 $branchesList = $pdo->query('SELECT id, name FROM dbo.branches ORDER BY name ASC')->fetchAll(PDO::FETCH_ASSOC);
 
 $pendingUsers = $pdo->query(
@@ -267,12 +567,12 @@ $pendingUsers = $pdo->query(
 $allUsers = $pdo->query('SELECT * FROM dbo.users ORDER BY id ASC')->fetchAll(PDO::FETCH_ASSOC);
 
 $bicutanUsers = array_values(array_filter($allUsers, static function (array $u): bool {
-    $b = strtolower(trim((string)($u['branch'] ?? '')));
+    $b = strtolower(itNormalizeBranch($u['branch'] ?? ''));
     return strpos($b, 'bicutan') !== false;
 }));
 
 $makatiUsers = array_values(array_filter($allUsers, static function (array $u): bool {
-    $b = strtolower(trim((string)($u['branch'] ?? '')));
+    $b = strtolower(itNormalizeBranch($u['branch'] ?? ''));
     return strpos($b, 'makati') !== false && strpos($b, 'bicutan') === false;
 }));
 
@@ -301,13 +601,13 @@ if ($tab === 'manifest') {
 $historyDirRows = [];
 if ($tab === 'historyDir') {
     $historyDirRows = $pdo->query(
-        "SELECT c.id, c.company_name,
+        "SELECT c.id, c.company_name, c.shipping_address,
                 COUNT(r.id) AS total_requests,
                 COALESCE(SUM(r.quantity), 0) AS total_qty,
                 MAX(r.created_at) AS latest_date
          FROM dbo.companies c
          LEFT JOIN dbo.stock_requests r ON c.id = r.company_id
-         GROUP BY c.id, c.company_name
+         GROUP BY c.id, c.company_name, c.shipping_address
          ORDER BY MAX(r.created_at) DESC, c.company_name ASC"
     )->fetchAll(PDO::FETCH_ASSOC);
 }
@@ -354,13 +654,12 @@ if ($tab === 'logs') {
         $like = '%' . $search_query . '%';
         $lParams = [':q1' => $like, ':q2' => $like, ':q3' => $like, ':q4' => $like];
     }
-    $lSql .= ' ORDER BY created_at DESC, id DESC';
+    $lSql .= ' ORDER BY id DESC';
     $lStmt = $pdo->prepare($lSql);
     $lStmt->execute($lParams);
     $securityLogs = $lStmt->fetchAll(PDO::FETCH_ASSOC);
 }
 
-// Keep all notifications in the list (seen items are un-highlighted, unseen items are highlighted)
 $allBranchNotifs = $pdo->query(
     "SELECT TOP 40 n.*, tb.name AS target_branch_name, sb.name AS source_branch_name
      FROM dbo.branch_notifications n
@@ -375,35 +674,101 @@ foreach ($allBranchNotifs as $bnItem) {
         $unseenNotifCount++;
     }
 }
+
+$logWarn = $_SESSION['security_log_warning'] ?? '';
+unset($_SESSION['security_log_warning']);
+$importErrDetail = $_SESSION['import_error_detail'] ?? '';
+unset($_SESSION['import_error_detail']);
 ?>
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>IT-Triplex Administration Portal</title>
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
     <style>
         * { box-sizing: border-box; }
         :root { --sidebar-width: 265px; }
-        body { background: #f1f5f9; font-family: 'Inter', system-ui, sans-serif; color: #334155; font-size: 0.88rem; }
-        .sidebar { width: var(--sidebar-width); height: 100vh; position: fixed; top: 0; left: 0; background: #ffffff; border-right: 1px solid #cbd5e1; display: flex; flex-direction: column; z-index: 1000; }
-        .sidebar-brand { padding: 20px; font-weight: 700; font-size: 1rem; color: #0f172a; border-bottom: 1px solid #e2e8f0; display: flex; align-items: center; gap: 10px; }
-        .sidebar-menu { list-style: none; padding: 14px 12px; margin: 0; flex-grow: 1; overflow-y: auto; display: flex; flex-direction: column; }
-        .sidebar-menu li a { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; color: #475569; text-decoration: none; border-radius: 6px; margin-bottom: 4px; font-weight: 500; transition: all 0.15s ease; }
-        .sidebar-menu li a:hover { background: #f8fafc; color: #0f172a; }
-        .sidebar-menu li.active a { background: #eff6ff; color: #2563eb; font-weight: 600; }
+        body { background: #f8fafc; font-family: 'Inter', system-ui, sans-serif; color: #0f172a; font-size: 0.88rem; margin: 0; }
+        .sidebar {
+            width: var(--sidebar-width); height: 100vh; position: fixed; top: 0; left: 0;
+            background: linear-gradient(180deg, #091326 0%, #060d1a 100%);
+            color: #cbd5e1; border-right: 1px solid rgba(255, 255, 255, 0.06);
+            display: flex; flex-direction: column; z-index: 1000;
+        }
+        .sidebar-brand {
+            padding: 20px 18px; font-weight: 700; font-size: 1.02rem; color: #ffffff;
+            border-bottom: 1px solid rgba(255, 255, 255, 0.06); display: flex; align-items: center; gap: 10px;
+        }
+        .brand-logo-mark {
+            width: 28px; height: 28px; border-radius: 6px;
+            background: linear-gradient(135deg, #38bdf8 0%, #2563eb 100%);
+            display: inline-flex; align-items: center; justify-content: center; color: #ffffff;
+        }
+        .sidebar-menu { list-style: none; padding: 14px 12px; margin: 0; flex-grow: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+        .sidebar-menu li a {
+            display: flex; align-items: center; justify-content: space-between;
+            padding: 10px 14px; color: #cbd5e1; text-decoration: none;
+            border-radius: 8px; font-weight: 500; transition: all 0.18s ease;
+        }
+        .sidebar-menu li a:hover { background: rgba(255, 255, 255, 0.06); color: #ffffff; }
+        .sidebar-menu li.active a {
+            background: #2563eb; color: #ffffff; font-weight: 600;
+            box-shadow: 0 4px 12px rgba(37, 99, 235, 0.35);
+        }
+        .sidebar-footer {
+            margin-top: auto; padding: 14px; border-top: 1px solid rgba(255, 255, 255, 0.08);
+            display: flex; align-items: center; gap: 10px;
+        }
+        .sidebar-avatar {
+            width: 30px; height: 30px; border-radius: 50%;
+            background: #06b6d4; color: #081120;
+            display: flex; align-items: center; justify-content: center; font-weight: 700; flex-shrink: 0;
+        }
         .main-content { margin-left: var(--sidebar-width); padding: 24px 28px; }
-        .card { border: 1px solid #cbd5e1; border-radius: 8px; background: #ffffff; box-shadow: 0 2px 4px -1px rgba(0, 0, 0, 0.03); }
-        .table th { background: #f8fafc; color: #475569; font-weight: 600; font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em; border-bottom: 1px solid #cbd5e1; }
+        .top-bar {
+            display: flex; justify-content: space-between; align-items: center;
+            margin-bottom: 18px; padding-bottom: 12px; border-bottom: 1px solid #cbd5e1;
+            flex-wrap: wrap; gap: 10px;
+        }
+        .stat-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 14px; margin-bottom: 18px; }
+        .stat-box {
+            background: #ffffff; border: 1px solid #e2e8f0; border-top: 3px solid #2563eb;
+            border-radius: 12px; padding: 14px 16px; box-shadow: 0 2px 8px rgba(15, 23, 42, 0.03);
+        }
+        .stat-box:nth-child(2) { border-top-color: #d97706; }
+        .stat-box:nth-child(3) { border-top-color: #059669; }
+        .stat-box:nth-child(4) { border-top-color: #0284c7; }
+        .stat-box span { font-size: 0.7rem; font-weight: 700; text-transform: uppercase; color: #64748b; }
+        .stat-box h4 { margin: 4px 0 0; font-weight: 700; font-size: 1.25rem; font-variant-numeric: tabular-nums; }
+        .card {
+            border: 1px solid #e2e8f0; border-radius: 12px; background: #ffffff;
+            box-shadow: 0 4px 14px rgba(15, 23, 42, 0.04);
+        }
+        .table { font-variant-numeric: tabular-nums; }
+        .table th {
+            background: #f1f5f9; color: #334155; font-weight: 600;
+            font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em;
+            border-bottom: 1px solid #cbd5e1;
+        }
         .notif-unseen { background: #eff6ff; border-left: 4px solid #2563eb; font-weight: 600; }
-        .notif-seen { background: #ffffff; border-left: 4px solid #e2e8f0; color: #64748b; font-weight: 400; }
+        .notif-seen { background: #ffffff; border-left: 4px solid #cbd5e1; color: #64748b; font-weight: 400; }
+        @media (max-width: 768px) {
+            .sidebar { position: relative; width: 100%; height: auto; }
+            .main-content { margin-left: 0; padding: 16px; }
+        }
     </style>
 </head>
 <body>
 
 <div class="sidebar">
-    <div class="sidebar-brand"><i class="fa-solid fa-shield-halved text-primary"></i> IT-Triplex Portal</div>
+    <div class="sidebar-brand">
+        <span class="brand-logo-mark"><i class="fa-solid fa-shield-halved fa-sm"></i></span>
+        <span>IT-Triplex Hub</span>
+    </div>
     <ul class="sidebar-menu">
         <li class="<?php echo $tab === 'pending' ? 'active' : ''; ?>">
             <a href="?tab=pending"><span><i class="fa-solid fa-user-clock me-2"></i>Pending Approvals</span><?php if (count($pendingUsers) > 0): ?><span class="badge bg-danger"><?php echo count($pendingUsers); ?></span><?php endif; ?></a>
@@ -411,24 +776,27 @@ foreach ($allBranchNotifs as $bnItem) {
         <li class="<?php echo $tab === 'viewAll' ? 'active' : ''; ?>"><a href="?tab=viewAll"><span><i class="fa-solid fa-users me-2"></i>All User Accounts</span></a></li>
         <li class="<?php echo $tab === 'viewBicutan' ? 'active' : ''; ?>"><a href="?tab=viewBicutan"><span><i class="fa-solid fa-warehouse me-2"></i>Bicutan Accounts</span></a></li>
         <li class="<?php echo $tab === 'viewMakati' ? 'active' : ''; ?>"><a href="?tab=viewMakati"><span><i class="fa-solid fa-building me-2"></i>Makati Accounts</span></a></li>
+        <li><a href="create_user.php"><span><i class="fa-solid fa-user-plus me-2"></i>Create Account Page</span></a></li>
         <li class="<?php echo $tab === 'manifest' ? 'active' : ''; ?>"><a href="?tab=manifest"><span><i class="fa-solid fa-barcode me-2"></i>Manifest ID Override</span></a></li>
         <li class="<?php echo in_array($tab, ['historyDir', 'historyDetail'], true) ? 'active' : ''; ?>"><a href="?tab=historyDir"><span><i class="fa-solid fa-clock-rotate-left me-2"></i>Request History</span></a></li>
         <li class="<?php echo $tab === 'catalog' ? 'active' : ''; ?>"><a href="?tab=catalog"><span><i class="fa-solid fa-file-import me-2"></i>Catalog &amp; Imports</span></a></li>
         <li class="<?php echo $tab === 'logs' ? 'active' : ''; ?>"><a href="?tab=logs"><span><i class="fa-solid fa-clipboard-list me-2"></i>Security Logs</span></a></li>
-
-        <li class="mt-auto px-3 py-2 border-top small text-muted">
-            <div class="fw-bold text-dark"><?php echo htmlspecialchars((string)($_SESSION['name'] ?? $_SESSION['username'] ?? 'IT Admin')); ?></div>
-            <div><?php echo htmlspecialchars((string)($_SESSION['role'] ?? $_SESSION['role_name'] ?? 'IT Support')); ?></div>
-        </li>
-        <li><a href="../Bicutan_inventory/logout.php" class="text-danger"><span><i class="fa-solid fa-right-from-bracket me-2"></i>Logout</span></a></li>
     </ul>
+
+    <div class="sidebar-footer">
+        <div class="sidebar-avatar"><i class="fa-solid fa-user-shield fa-xs"></i></div>
+        <div style="line-height:1.25;">
+            <div class="fw-bold text-white small"><?php echo htmlspecialchars((string)($_SESSION['full_name'] ?? $_SESSION['name'] ?? $_SESSION['username'] ?? 'IT Admin')); ?></div>
+            <div class="text-secondary" style="font-size:0.72rem;"><?php echo htmlspecialchars((string)($_SESSION['role'] ?? $_SESSION['role_name'] ?? 'IT Support')); ?></div>
+            <a href="../index.php?logout=1" class="text-danger text-decoration-none fw-semibold" style="font-size:0.74rem;">Logout</a>
+        </div>
+    </div>
 </div>
 
 <div class="main-content">
 
-    <!-- SINGLE BACK TO DASHBOARD BUTTON + CREATE USER + TOP-RIGHT NOTIFICATION BELL -->
-    <div class="d-flex justify-content-between align-items-center mb-3 pb-2 border-bottom flex-wrap gap-2">
-        <div class="d-flex align-items-center gap-2">
+    <div class="top-bar">
+        <div class="d-flex align-items-center gap-2 flex-wrap">
             <a href="../index.php" class="btn btn-outline-secondary btn-sm">
                 <i class="fa-solid fa-arrow-left me-1"></i> Back to Dashboard
             </a>
@@ -486,17 +854,33 @@ foreach ($allBranchNotifs as $bnItem) {
         </div>
     </div>
 
+    <div class="stat-strip">
+        <div class="stat-box"><span>Pending Approvals</span><h4><?php echo count($pendingUsers); ?></h4></div>
+        <div class="stat-box"><span>Total Accounts</span><h4><?php echo count($allUsers); ?></h4></div>
+        <div class="stat-box"><span>Bicutan Accounts</span><h4><?php echo count($bicutanUsers); ?></h4></div>
+        <div class="stat-box"><span>Makati Accounts</span><h4><?php echo count($makatiUsers); ?></h4></div>
+    </div>
+
+    <?php if ($logWarn !== ''): ?>
+        <div class="alert alert-warning py-2 px-3 small mb-3">
+            Security log warning: <strong><?php echo htmlspecialchars($logWarn); ?></strong>
+        </div>
+    <?php endif; ?>
+
     <?php if ($msg !== ''): ?>
-        <div class="alert alert-info alert-dismissible fade show py-2 px-3 small mb-3">
+        <?php $isErr = strpos($msg, 'error') === 0 || strpos($msg, 'invalid') === 0 || $msg === 'username_exists'; ?>
+        <div class="alert <?php echo $isErr ? 'alert-danger' : 'alert-info'; ?> alert-dismissible fade show py-2 px-3 small mb-3">
             Status: <strong><?php echo htmlspecialchars($msg); ?></strong>
             <?php if (!empty($_SESSION['import_summary'])): ?>
                 — <?php echo htmlspecialchars((string)$_SESSION['import_summary']); unset($_SESSION['import_summary']); ?>
+            <?php endif; ?>
+            <?php if ($importErrDetail !== ''): ?>
+                — <?php echo htmlspecialchars($importErrDetail); ?>
             <?php endif; ?>
             <button type="button" class="btn-close btn-close-sm" data-bs-dismiss="alert"></button>
         </div>
     <?php endif; ?>
 
-    <!-- TAB 1: PENDING APPROVALS -->
     <?php if ($tab === 'pending'): ?>
         <h3 class="fw-bold mb-3"><i class="fa-solid fa-user-clock text-primary"></i> Pending Account Approvals</h3>
         <div class="card p-4">
@@ -538,7 +922,6 @@ foreach ($allBranchNotifs as $bnItem) {
             </div>
         </div>
 
-    <!-- TAB 2: ALL / BICUTAN / MAKATI ACCOUNTS -->
     <?php elseif (in_array($tab, ['viewAll', 'viewBicutan', 'viewMakati'], true)): ?>
         <?php
         $displayUsers = $allUsers;
@@ -563,7 +946,7 @@ foreach ($allBranchNotifs as $bnItem) {
                         <?php foreach ($displayUsers as $u): ?>
                             <?php
                             $uRole   = (string)($u['role_name'] ?? $u['role'] ?? 'Operations');
-                            $uBranch = (string)($u['branch'] ?? 'Makati');
+                            $uBranch = itNormalizeBranch($u['branch'] ?? 'Makati');
                             $uFirst  = (string)($u['firstname'] ?? '');
                             $uLast   = (string)($u['lastname'] ?? '');
                             $uName   = (string)($u['name'] ?? trim($uFirst . ' ' . $uLast) ?: $u['username']);
@@ -605,7 +988,6 @@ foreach ($allBranchNotifs as $bnItem) {
             </div>
         </div>
 
-    <!-- TAB 3: MANIFEST ID OVERRIDE -->
     <?php elseif ($tab === 'manifest'): ?>
         <h3 class="fw-bold mb-3"><i class="fa-solid fa-barcode text-primary"></i> Manifest ID Override</h3>
         <div class="card p-3 mb-3">
@@ -649,7 +1031,6 @@ foreach ($allBranchNotifs as $bnItem) {
             </div>
         </div>
 
-    <!-- TAB 4: REQUEST HISTORY DIRECTORY -->
     <?php elseif ($tab === 'historyDir'): ?>
         <div class="d-flex justify-content-between align-items-center mb-3">
             <h3 class="fw-bold mb-0"><i class="fa-solid fa-clock-rotate-left text-primary"></i> Company Request Directory</h3>
@@ -658,14 +1039,15 @@ foreach ($allBranchNotifs as $bnItem) {
         <div class="card p-4">
             <div class="table-responsive">
                 <table class="table table-hover align-middle mb-0">
-                    <thead><tr><th>Company Name</th><th class="text-center">Total Requests</th><th class="text-center">Total Qty</th><th>Latest Request</th><th class="text-end">Details</th></tr></thead>
+                    <thead><tr><th>Company Name</th><th>Shipping Address</th><th class="text-center">Total Requests</th><th class="text-center">Total Qty</th><th>Latest Request</th><th class="text-end">Details</th></tr></thead>
                     <tbody>
                     <?php if (empty($historyDirRows)): ?>
-                        <tr><td colspan="5" class="text-center text-muted py-4">No company records found.</td></tr>
+                        <tr><td colspan="6" class="text-center text-muted py-4">No company records found.</td></tr>
                     <?php else: ?>
                         <?php foreach ($historyDirRows as $hd): ?>
                             <tr>
                                 <td><strong><?php echo htmlspecialchars((string)$hd['company_name']); ?></strong></td>
+                                <td><small class="text-muted"><?php echo htmlspecialchars((string)($hd['shipping_address'] ?? '-')); ?></small></td>
                                 <td class="text-center"><?php echo (int)$hd['total_requests']; ?></td>
                                 <td class="text-center"><?php echo number_format((float)$hd['total_qty']); ?></td>
                                 <td><small class="text-muted"><?php echo !empty($hd['latest_date']) ? date('M d, Y h:i A', strtotime((string)$hd['latest_date'])) : 'No orders yet'; ?></small></td>
@@ -680,7 +1062,6 @@ foreach ($allBranchNotifs as $bnItem) {
             </div>
         </div>
 
-    <!-- TAB 5: REQUEST HISTORY LINE ITEMS -->
     <?php elseif ($tab === 'historyDetail'): ?>
         <div class="d-flex justify-content-between align-items-center mb-3">
             <h3 class="fw-bold mb-0"><i class="fa-solid fa-list-check text-primary"></i> Orders: <?php echo htmlspecialchars($selectedCompanyName); ?></h3>
@@ -713,7 +1094,6 @@ foreach ($allBranchNotifs as $bnItem) {
             </div>
         </div>
 
-    <!-- TAB 6: CATALOG & EXCEL/CSV IMPORTS -->
     <?php elseif ($tab === 'catalog'): ?>
         <h3 class="fw-bold mb-3"><i class="fa-solid fa-file-import text-primary"></i> Import Companies &amp; Branch Inventory</h3>
         <div class="row g-4">
@@ -767,7 +1147,6 @@ foreach ($allBranchNotifs as $bnItem) {
             </div>
         </div>
 
-    <!-- TAB 7: SECURITY LOGS -->
     <?php elseif ($tab === 'logs'): ?>
         <h3 class="fw-bold mb-3"><i class="fa-solid fa-clipboard-list text-primary"></i> Security &amp; Activity Logs</h3>
         <div class="card p-3 mb-3">
@@ -805,7 +1184,6 @@ foreach ($allBranchNotifs as $bnItem) {
     <?php endif; ?>
 </div>
 
-<!-- CREATE ACCOUNT MODAL -->
 <div class="modal fade" id="createUserModal" tabindex="-1" aria-hidden="true">
     <div class="modal-dialog modal-dialog-centered">
         <div class="modal-content">
@@ -856,7 +1234,6 @@ foreach ($allBranchNotifs as $bnItem) {
     </div>
 </div>
 
-<!-- EDIT ACCOUNT MODAL -->
 <div class="modal fade" id="editUserModal" tabindex="-1" aria-hidden="true">
     <div class="modal-dialog modal-dialog-centered">
         <div class="modal-content">

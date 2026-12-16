@@ -7,10 +7,22 @@ if (session_status() === PHP_SESSION_NONE) {
 
 require_once __DIR__ . '/config/db.php';
 require_once __DIR__ . '/includes/auth.php';
+if (file_exists(__DIR__ . '/includes/portal_helpers.php')) {
+    require_once __DIR__ . '/includes/portal_helpers.php';
+}
 
 $error = '';
 
 if (isset($_GET['logout'])) {
+    try {
+        if (function_exists('logSecurityEvent')) {
+            $pdoLog = getDbConnection();
+            logSecurityEvent($pdoLog, 'LOGOUT', 'User logged out from central hub.');
+        }
+    } catch (Throwable $ex) {
+        error_log('Index logout log error: ' . $ex->getMessage());
+    }
+
     $_SESSION = [];
     if (ini_get('session.use_cookies')) {
         $params = session_get_cookie_params();
@@ -35,6 +47,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'login
 
     try {
         $pdo = getDbConnection();
+        if (function_exists('ensurePortalSchema')) {
+            ensurePortalSchema($pdo);
+        }
+
         $stmt = $pdo->prepare('SELECT TOP (1) * FROM dbo.users WHERE username = :username');
         $stmt->execute([':username' => $username]);
         $user = $stmt->fetch(PDO::FETCH_ASSOC);
@@ -42,8 +58,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'login
         if ($user) {
             if (isset($user['is_approved']) && (int)$user['is_approved'] === 0) {
                 $error = 'Your account is still pending IT approval.';
+                if (function_exists('logSecurityEvent')) {
+                    logSecurityEvent($pdo, 'LOGIN_FAILED', "Pending approval login attempt for '{$username}'", (int)$user['id'], $username, (string)($user['role'] ?? ''), (string)($user['branch'] ?? ''));
+                }
             } elseif (isset($user['is_active']) && (int)$user['is_active'] === 0) {
                 $error = 'Your account is inactive.';
+                if (function_exists('logSecurityEvent')) {
+                    logSecurityEvent($pdo, 'LOGIN_FAILED', "Inactive account login attempt for '{$username}'", (int)$user['id'], $username, (string)($user['role'] ?? ''), (string)($user['branch'] ?? ''));
+                }
             } elseif (password_verify($password, (string)($user['password_hash'] ?? ''))) {
                 session_regenerate_id(true);
                 $roleVal = trim((string)($user['role'] ?? $user['role_name'] ?? 'User'));
@@ -51,6 +73,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'login
                 if ($fullName === '') {
                     $fullName = (string)($user['name'] ?? $user['username']);
                 }
+
+                $rawBranch = $user['branch'] ?? '';
+                if (is_array($rawBranch)) {
+                    $rawBranch = $rawBranch['name'] ?? $rawBranch['branch_name'] ?? '';
+                }
+                $branchStr = trim((string)$rawBranch);
 
                 $_SESSION['logged_in'] = true;
                 $_SESSION['user_id']   = (int)$user['id'];
@@ -62,34 +90,44 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'login
                 $_SESSION['branch_id'] = isset($user['branch_id']) && $user['branch_id'] !== null
                     ? (int)$user['branch_id']
                     : null;
-                $_SESSION['branch']    = (string)($user['branch'] ?? '');
+                $_SESSION['branch']    = $branchStr;
+
+                if (function_exists('logSecurityEvent')) {
+                    logSecurityEvent($pdo, 'LOGIN_SUCCESS', "Logged in as '{$username}' via index.php", (int)$user['id'], (string)$user['username'], $roleVal, $branchStr);
+                }
 
                 header('Location: index.php');
                 exit;
             } else {
                 $error = 'Invalid username or password.';
+                if (function_exists('logSecurityEvent')) {
+                    logSecurityEvent($pdo, 'LOGIN_FAILED', "Failed login attempt for '{$username}'", (int)$user['id'], $username, (string)($user['role'] ?? ''), (string)($user['branch'] ?? ''));
+                }
             }
         } else {
             $error = 'Invalid username or password.';
+            if (function_exists('logSecurityEvent')) {
+                logSecurityEvent($pdo, 'LOGIN_FAILED', "Unknown username login attempt '{$username}'", null, $username);
+            }
         }
     } catch (Throwable $ex) {
+        error_log('Index login error: ' . $ex->getMessage());
         $error = 'Login error: ' . $ex->getMessage();
     }
 }
 
-$isLoggedIn = !empty($_SESSION['user_id']);
+$isLoggedIn = !empty($_SESSION['user_id']) || !empty($_SESSION['logged_in']);
 $isGlobal   = $isLoggedIn && isGlobalRole();
 $userBranch = isset($_SESSION['branch_id']) && $_SESSION['branch_id'] !== null ? (int)$_SESSION['branch_id'] : null;
 
 $displayName = (string)($_SESSION['full_name'] ?? $_SESSION['name'] ?? $_SESSION['username'] ?? 'User');
 $displayRole = (string)($_SESSION['role_name'] ?? $_SESSION['role'] ?? 'User');
 
-// Map branch_id => module info
 $branchModules = [
     1 => [
         'title' => 'Makati',
         'desc'  => 'Makati inventory',
-        'url'   => 'Makati_inventory/Makati.php',
+        'url'   => 'Makati_inventory/makati_front.php',
         'icon'  => '🏙️',
     ],
     2 => [
@@ -349,7 +387,6 @@ $branchModules = [
             color: #64748b;
             font-size: 13px;
         }
-        
     </style>
 </head>
 <body>

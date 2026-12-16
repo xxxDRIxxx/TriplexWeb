@@ -117,6 +117,11 @@ if ((int)$pdo->query('SELECT COUNT(*) FROM dbo.markings')->fetchColumn() === 0) 
     }
 }
 
+// Ensure shipping_address exists on dbo.companies
+if ($pdo->query("SELECT COL_LENGTH('dbo.companies', 'shipping_address')")->fetchColumn() === null) {
+    $pdo->exec("ALTER TABLE dbo.companies ADD [shipping_address] NVARCHAR(500) NULL");
+}
+
 $columns_to_check = [
     'company_id'              => 'INT NULL',
     'branch_id'               => 'INT NULL',
@@ -143,6 +148,7 @@ $columns_to_check = [
     'marking'                 => 'NVARCHAR(100) NULL',
     'care_of'                 => 'NVARCHAR(255) NULL',
     'remarks'                 => 'NVARCHAR(1000) NULL',
+    'shipping_address'        => 'NVARCHAR(500) NULL',
     'delay_reason'            => 'NVARCHAR(500) NULL',
     'redelivery_date'         => 'DATETIME2 NULL',
     'approved_by'             => 'NVARCHAR(255) NULL',
@@ -173,6 +179,9 @@ $hasUpdatedAtCol    = $pdo->query("SELECT COL_LENGTH('dbo.items', 'updated_at')"
 $makatiBranchId    = function_exists('getBranchIdByName') ? (int)getBranchIdByName($pdo, 'Makati') : 1;
 $canSeeAllBranches = function_exists('canViewAllBranchesInventory') ? (bool)canViewAllBranchesInventory() : $isGlobalAdmin;
 $canAcceptStock    = true;
+if (function_exists('canAcceptOrRejectBranchStock') && !$isGlobalAdmin && $sessionBranch !== 'makati') {
+    $canAcceptStock = canAcceptOrRejectBranchStock() || (function_exists('canApproveOrRejectQueues') && canApproveOrRejectQueues());
+}
 $isAdminUser       = function_exists('isAdminOnlyRole') ? isAdminOnlyRole() : ($sessionRole === 'admin');
 $currentUserId     = isset($_SESSION['user_id']) ? (int)$_SESSION['user_id'] : null;
 $activePersonnel   = (string)($_SESSION['full_name'] ?? $_SESSION['name'] ?? $_SESSION['username'] ?? 'Makati Hub User');
@@ -187,6 +196,36 @@ $search_query = isset($_GET['q']) ? trim((string)$_GET['q']) : '';
 
 if ($search_query !== '' && function_exists('logQueryActivity')) {
     logQueryActivity($pdo, 'Makati Inventory', ['q' => $search_query]);
+}
+
+function isReplenishmentOrder(array $req): bool
+{
+    $rType = strtoupper(trim((string)($req['request_type'] ?? '')));
+    if (in_array($rType, ['AUTO_TRANSFER', 'MANUAL_TRANSFER', 'REPLENISHMENT'], true)) {
+        return true;
+    }
+    if (!empty($req['is_auto_transfer']) && (int)$req['is_auto_transfer'] === 1) {
+        return true;
+    }
+    $mk = (string)($req['marking'] ?? '');
+    if (stripos($mk, 'Replenishment') !== false) {
+        return true;
+    }
+    $purp = (string)($req['purpose'] ?? '');
+    if (stripos($purp, 'Replenishment') !== false) {
+        return true;
+    }
+    return false;
+}
+
+function getReplenishmentBadgeHtml(array $req): string
+{
+    if (!isReplenishmentOrder($req)) {
+        return '';
+    }
+    $rType = strtoupper(trim((string)($req['request_type'] ?? '')));
+    $label = ($rType === 'AUTO_TRANSFER') ? 'FOR REPLENISHMENT (AUTO)' : 'FOR REPLENISHMENT';
+    return ' <span class="badge badge-replenish">🔁 ' . htmlspecialchars($label, ENT_QUOTES, 'UTF-8') . '</span>';
 }
 
 function logMakatiTx(PDO $pdo, string $type, ?int $refId, string $desc, int $qtyChange): void
@@ -266,6 +305,88 @@ function getMakatiCountdownBadge(array $req): string
     return '<span class="live-countdown" data-target="' . htmlspecialchars($targetDt, ENT_QUOTES, 'UTF-8') . '">...</span>';
 }
 
+// Add Company / Customer (with optional shipping_address)
+if (isset($_POST['action']) && $_POST['action'] === 'add_company_with_address') {
+    if (!hash_equals((string)$_SESSION['csrf_token'], (string)($_POST['csrf_token'] ?? ''))) {
+        die('Invalid CSRF token.');
+    }
+    $cName = trim((string)($_POST['company_name'] ?? ''));
+    $extId = (($_POST['external_customer_id'] ?? '') !== '' && ctype_digit((string)$_POST['external_customer_id']))
+        ? (int)$_POST['external_customer_id']
+        : null;
+    $shipAddr = trim((string)($_POST['shipping_address'] ?? ''));
+
+    if ($cName !== '' && $cName !== '.') {
+        $chk = $pdo->prepare('SELECT TOP (1) id FROM dbo.companies WHERE LOWER(company_name) = LOWER(:cmp_chk_n)');
+        $chk->execute([':cmp_chk_n' => $cName]);
+        if ($chk->fetchColumn() !== false) {
+            header('Location: ?tab=history&msg=error_duplicate_company');
+            exit;
+        }
+        $ins = $pdo->prepare(
+            'INSERT INTO dbo.companies (external_customer_id, company_name, shipping_address, branch_id, created_by)
+             VALUES (:cmp_ext, :cmp_nm, :cmp_addr, :cmp_bid, :cmp_by)'
+        );
+        $ins->execute([
+            ':cmp_ext'  => $extId,
+            ':cmp_nm'   => substr($cName, 0, 250),
+            ':cmp_addr' => $shipAddr !== '' ? substr($shipAddr, 0, 495) : null,
+            ':cmp_bid'  => $makatiBranchId,
+            ':cmp_by'   => $activePersonnel,
+        ]);
+        header('Location: ?tab=history&msg=company_added');
+        exit;
+    }
+    header('Location: ?tab=history&msg=error_empty_company_name');
+    exit;
+}
+
+// Edit Company / Customer Details (including shipping_address)
+if (isset($_POST['action']) && $_POST['action'] === 'update_company_details') {
+    if (!hash_equals((string)$_SESSION['csrf_token'], (string)($_POST['csrf_token'] ?? ''))) {
+        die('Invalid CSRF token.');
+    }
+    $compId   = (int)($_POST['company_id'] ?? 0);
+    $cName    = trim((string)($_POST['company_name'] ?? ''));
+    $extId    = (($_POST['external_customer_id'] ?? '') !== '' && ctype_digit((string)$_POST['external_customer_id']))
+        ? (int)$_POST['external_customer_id']
+        : null;
+    $shipAddr = trim((string)($_POST['shipping_address'] ?? ''));
+
+    if ($compId > 0 && $cName !== '') {
+        $updComp = $pdo->prepare(
+            'UPDATE dbo.companies
+             SET company_name = :upd_cmp_nm,
+                 external_customer_id = :upd_cmp_ext,
+                 shipping_address = :upd_cmp_addr
+             WHERE id = :upd_cmp_id'
+        );
+        $updComp->execute([
+            ':upd_cmp_nm'   => substr($cName, 0, 250),
+            ':upd_cmp_ext'  => $extId,
+            ':upd_cmp_addr' => $shipAddr !== '' ? substr($shipAddr, 0, 495) : null,
+            ':upd_cmp_id'   => $compId,
+        ]);
+
+        // Also sync shipping_address onto pending/active requests for this company
+        if ($shipAddr !== '') {
+            $syncReq = $pdo->prepare(
+                "UPDATE dbo.stock_requests
+                 SET shipping_address = :sync_addr, updated_at = SYSDATETIME()
+                 WHERE company_id = :sync_cid AND status NOT IN ('Completed', 'Delivered', 'Rejected')"
+            );
+            $syncReq->execute([
+                ':sync_addr' => substr($shipAddr, 0, 495),
+                ':sync_cid'  => $compId,
+            ]);
+        }
+        header('Location: ?tab=history&msg=company_updated');
+        exit;
+    }
+    header('Location: ?tab=history&msg=error_company_update');
+    exit;
+}
+
 // Downloadable CSV form templates
 if (isset($_GET['action']) && $_GET['action'] === 'download_inventory_template') {
     header('Content-Type: text/csv; charset=utf-8');
@@ -284,9 +405,9 @@ if (isset($_GET['action']) && $_GET['action'] === 'download_customer_template') 
     header('Content-Disposition: attachment; filename="makati_customer_import_template.csv"');
     echo "\xEF\xBB\xBF";
     $out = fopen('php://output', 'w');
-    fputcsv($out, ['CustomerID', 'CustomerName']);
-    fputcsv($out, ['8317', 'OOCL PHILIPPINES INC.']);
-    fputcsv($out, ['8318', 'OXFORD CYBERNETICS, INC.']);
+    fputcsv($out, ['CustomerID', 'CustomerName', 'ShippingAddress']);
+    fputcsv($out, ['8317', 'OOCL PHILIPPINES INC.', 'Makati City']);
+    fputcsv($out, ['8318', 'OXFORD CYBERNETICS, INC.', '']);
     fclose($out);
     exit;
 }
@@ -591,11 +712,9 @@ if (isset($_POST['action']) && in_array($_POST['action'], ['approve_request', 'r
                     ':ap_id'   => $reqId,
                 ]);
 
-                // Mark any related notification as seen
                 $markN = $pdo->prepare('UPDATE dbo.branch_notifications SET is_seen = 1, is_read = 1 WHERE related_request_id = :n_req_id');
                 $markN->execute([':n_req_id' => $reqId]);
 
-                // Notify requesting branch if this was a cross-branch shortfall request
                 if (!empty($reqRow['source_branch_id']) && (int)$reqRow['source_branch_id'] !== $makatiBranchId && function_exists('createPortalNotification')) {
                     $itemLbl = (string)($reqRow['paper_item_name'] ?? 'Stock Item');
                     $qLbl    = (int)($reqRow['quantity'] ?? 0);
@@ -604,7 +723,7 @@ if (isset($_POST['action']) && in_array($_POST['action'], ['approve_request', 'r
                         (int)$reqRow['source_branch_id'],
                         'TRANSFER_ACCEPTED',
                         'Stock Request Accepted & Locked by Makati',
-                        "Makati ({$activePersonnel}) accepted and locked your request for {$qLbl} unit(s) of {$itemLbl}.",
+                        "Makati ({$activePersonnel}) accepted and locked your replenishment request for {$qLbl} unit(s) of {$itemLbl}.",
                         $makatiBranchId,
                         !empty($reqRow['item_id']) ? (int)$reqRow['item_id'] : null,
                         $reqId,
@@ -911,16 +1030,29 @@ if (isset($_GET['action']) && $_GET['action'] === 'export_csv') {
     header('Content-Type: text/csv; charset=utf-8');
     header('Content-Disposition: attachment; filename="makati_transactions_backup_' . date('Y-m-d') . '.csv"');
     $out = fopen('php://output', 'w');
-    fputcsv($out, ['Batch Ref', 'Company', 'SKU', 'Item Name', 'Qty', 'Status', 'Created At', 'Requested By', 'Marking', 'c/o']);
+    fputcsv($out, ['Batch Ref', 'Company', 'Shipping Address', 'SKU', 'Item Name', 'Qty', 'Status', 'Created At', 'Requested By', 'Marking', 'c/o']);
     $rows = $pdo->query("
-        SELECT r.*, c.company_name, COALESCE(i.item_name, r.paper_item_name, 'Special Cut') AS item_name, COALESCE(i.sku, 'SPECIAL') AS sku
+        SELECT r.*, c.company_name, COALESCE(r.shipping_address, c.shipping_address) AS effective_shipping_address,
+               COALESCE(i.item_name, r.paper_item_name, 'Special Cut') AS item_name, COALESCE(i.sku, 'SPECIAL') AS sku
         FROM dbo.stock_requests r
         LEFT JOIN dbo.companies c ON r.company_id = c.id
         LEFT JOIN dbo.items i ON r.item_id = i.id
         ORDER BY r.id DESC
     ")->fetchAll(PDO::FETCH_ASSOC);
     foreach ($rows as $r) {
-        fputcsv($out, [$r['batch_reference'] ?? '', $r['company_name'] ?? 'N/A', $r['sku'], $r['item_name'], $r['quantity'], $r['status'], $r['created_at'], $r['requested_by'], $r['marking'] ?? '', $r['care_of'] ?? '']);
+        fputcsv($out, [
+            $r['batch_reference'] ?? '',
+            $r['company_name'] ?? 'N/A',
+            $r['effective_shipping_address'] ?? '',
+            $r['sku'],
+            $r['item_name'],
+            $r['quantity'],
+            $r['status'],
+            $r['created_at'],
+            $r['requested_by'],
+            $r['marking'] ?? '',
+            $r['care_of'] ?? '',
+        ]);
     }
     fclose($out);
     exit;
@@ -930,9 +1062,10 @@ if (isset($_GET['action']) && $_GET['action'] === 'export_shipping_excel') {
     header('Content-Type: text/csv; charset=utf-8');
     header('Content-Disposition: attachment; filename="Makati_Shipping_Report_' . date('Y_m_d') . '.csv"');
     $out = fopen('php://output', 'w');
-    fputcsv($out, ['Tracking ID', 'SKU', 'Item Name', 'Qty', 'Company', 'Status', 'Delay Reason', 'Redelivery Date', 'Updated At']);
+    fputcsv($out, ['Tracking ID', 'SKU', 'Item Name', 'Qty', 'Company', 'Shipping Address', 'Status', 'Delay Reason', 'Redelivery Date', 'Updated At']);
     $rows = $pdo->query("
         SELECT r.id, r.quantity, r.status, r.delay_reason, r.redelivery_date, r.updated_at, c.company_name,
+               COALESCE(r.shipping_address, c.shipping_address) AS effective_shipping_address,
                COALESCE(i.item_name, r.paper_item_name, 'Special Cut') AS item_name,
                COALESCE(i.sku, 'SPECIAL') AS sku
         FROM dbo.stock_requests r
@@ -942,7 +1075,18 @@ if (isset($_GET['action']) && $_GET['action'] === 'export_shipping_excel') {
         ORDER BY r.updated_at DESC
     ")->fetchAll(PDO::FETCH_ASSOC);
     foreach ($rows as $r) {
-        fputcsv($out, ['#TRK-' . $r['id'], $r['sku'], $r['item_name'], $r['quantity'], $r['company_name'] ?? 'N/A', $r['status'], $r['delay_reason'] ?? '', $r['redelivery_date'] ?? '', $r['updated_at']]);
+        fputcsv($out, [
+            '#TRK-' . $r['id'],
+            $r['sku'],
+            $r['item_name'],
+            $r['quantity'],
+            $r['company_name'] ?? 'N/A',
+            $r['effective_shipping_address'] ?? '',
+            $r['status'],
+            $r['delay_reason'] ?? '',
+            $r['redelivery_date'] ?? '',
+            $r['updated_at'],
+        ]);
     }
     fclose($out);
     exit;
@@ -953,6 +1097,11 @@ $sizes_list      = $pdo->query('SELECT * FROM dbo.sizes ORDER BY name ASC')->fet
 $markings_list   = $pdo->query('SELECT * FROM dbo.markings ORDER BY name ASC')->fetchAll(PDO::FETCH_ASSOC);
 $companies_list  = $pdo->query('SELECT * FROM dbo.companies ORDER BY company_name ASC')->fetchAll(PDO::FETCH_ASSOC);
 $allBranchesList = $pdo->query('SELECT id, name FROM dbo.branches ORDER BY name ASC')->fetchAll(PDO::FETCH_ASSOC);
+
+$companyAddrLookup = [];
+foreach ($companies_list as $cmpRow) {
+    $companyAddrLookup[(int)$cmpRow['id']] = (string)($cmpRow['shipping_address'] ?? '');
+}
 
 $filterBranchId = isset($_GET['filter_branch_id']) && $_GET['filter_branch_id'] !== '' ? (int)$_GET['filter_branch_id'] : 0;
 if (!$canSeeAllBranches) {
@@ -998,6 +1147,7 @@ if (isset($_POST['action']) && in_array($_POST['action'], ['submit_makati_reques
     $purpose          = $purposeInput !== '' ? $purposeInput : ($remarksMsg !== '' ? $remarksMsg : 'Direct Request from Makati Hub');
     $company_id       = isset($_POST['company_id']) && $_POST['company_id'] !== '' ? (int)$_POST['company_id'] : 0;
     $new_company      = isset($_POST['new_company']) ? trim((string)$_POST['new_company']) : '';
+    $shipAddressInput = trim((string)($_POST['shipping_address'] ?? ''));
     $priority         = trim((string)($_POST['priority'] ?? '2-3 Days'));
     $target_date      = !empty($_POST['target_date']) ? (string)$_POST['target_date'] : date('Y-m-d', strtotime('+3 days'));
 
@@ -1018,16 +1168,30 @@ if (isset($_POST['action']) && in_array($_POST['action'], ['submit_makati_reques
             $existingId = $chk_stmt->fetchColumn();
             if ($existingId !== false) {
                 $company_id = (int)$existingId;
+                if ($shipAddressInput !== '') {
+                    $updShip = $pdo->prepare('UPDATE dbo.companies SET shipping_address = :sh_addr WHERE id = :sh_cid');
+                    $updShip->execute([':sh_addr' => substr($shipAddressInput, 0, 495), ':sh_cid' => $company_id]);
+                }
             } else {
-                $ins_comp = $pdo->prepare('INSERT INTO dbo.companies (company_name, branch_id, created_by) VALUES (:cmp_name, :cmp_bid, :cmp_by)');
-                $ins_comp->execute([':cmp_name' => $new_company, ':cmp_bid' => $makatiBranchId, ':cmp_by' => $requested_by]);
+                $ins_comp = $pdo->prepare('INSERT INTO dbo.companies (company_name, shipping_address, branch_id, created_by) VALUES (:cmp_name, :cmp_saddr, :cmp_bid, :cmp_by)');
+                $ins_comp->execute([
+                    ':cmp_name'  => $new_company,
+                    ':cmp_saddr' => $shipAddressInput !== '' ? substr($shipAddressInput, 0, 495) : null,
+                    ':cmp_bid'   => $makatiBranchId,
+                    ':cmp_by'    => $requested_by,
+                ]);
                 $company_id = (int)($pdo->lastInsertId() ?: 0);
                 if ($company_id <= 0) {
                     $chk_stmt->execute([':cmp_chk' => $new_company]);
                     $company_id = (int)($chk_stmt->fetchColumn() ?: 0);
                 }
             }
+        } elseif ($company_id > 0 && $shipAddressInput !== '') {
+            $updShip = $pdo->prepare('UPDATE dbo.companies SET shipping_address = :sh_addr WHERE id = :sh_cid');
+            $updShip->execute([':sh_addr' => substr($shipAddressInput, 0, 495), ':sh_cid' => $company_id]);
         }
+
+        $resolvedShipAddr = $shipAddressInput !== '' ? $shipAddressInput : ($company_id > 0 ? ($companyAddrLookup[$company_id] ?? '') : '');
 
         $batch_ref = 'REQ-MKT-' . strtoupper(substr(uniqid(), -6)) . '-' . date('ymd');
         $pdo->prepare(
@@ -1043,11 +1207,11 @@ if (isset($_POST['action']) && in_array($_POST['action'], ['submit_makati_reques
 
         $stmt = $pdo->prepare(
             "INSERT INTO dbo.stock_requests
-             (item_id, requested_by, company_id, branch_id, source_branch_id, quantity, purpose, remarks,
+             (item_id, requested_by, company_id, branch_id, source_branch_id, quantity, purpose, remarks, shipping_address,
               priority, target_date, status, batch_reference, request_type, paper_item_name, special_cut_size,
               width, height, unit, marking, care_of, receiving_status, created_at, updated_at)
              VALUES
-             (:sr_item_id, :sr_req_by, :sr_cid, :sr_bid, :sr_sbid, :sr_qty, :sr_purpose, :sr_remarks,
+             (:sr_item_id, :sr_req_by, :sr_cid, :sr_bid, :sr_sbid, :sr_qty, :sr_purpose, :sr_remarks, :sr_saddr,
               :sr_prio, :sr_tdate, 'Pending', :sr_bref, :sr_rtype, :sr_pname, :sr_csize,
               :sr_w, :sr_h, :sr_unit, :sr_mark, :sr_co, 'For Receiving', SYSDATETIME(), SYSDATETIME())"
         );
@@ -1077,6 +1241,7 @@ if (isset($_POST['action']) && in_array($_POST['action'], ['submit_makati_reques
                 ':sr_qty'      => $qty,
                 ':sr_purpose'  => $purpose,
                 ':sr_remarks'  => $remarksMsg !== '' ? $remarksMsg : null,
+                ':sr_saddr'    => $resolvedShipAddr !== '' ? substr($resolvedShipAddr, 0, 495) : null,
                 ':sr_prio'     => $priority,
                 ':sr_tdate'    => $target_date,
                 ':sr_bref'     => $batch_ref,
@@ -1155,7 +1320,7 @@ if (isset($_POST['action']) && in_array($_POST['action'], ['submit_makati_reques
 }
 
 $queue_requests = $pdo->query("
-    SELECT r.*, c.company_name,
+    SELECT r.*, c.company_name, COALESCE(r.shipping_address, c.shipping_address) AS effective_shipping_address,
            COALESCE(b.name, 'Makati') AS target_branch_name,
            COALESCE(sb.name, b.name, 'Makati') AS branch_name,
            COALESCE(sb.name, b.name, 'Makati') AS source_branch_name,
@@ -1174,7 +1339,7 @@ $queue_requests = $pdo->query("
 $queues_data = $queue_requests;
 
 $production_data = $pdo->query("
-    SELECT r.*, c.company_name,
+    SELECT r.*, c.company_name, COALESCE(r.shipping_address, c.shipping_address) AS effective_shipping_address,
            COALESCE(sb.name, b.name, 'Makati') AS source_branch_name,
            COALESCE(i.item_name, r.paper_item_name, 'Paper Item') AS item_name,
            COALESCE(i.sku, 'PROD') AS sku
@@ -1191,7 +1356,7 @@ $catCond  = $hasItemCategoryCol ? " OR i.category LIKE '%Special Cut%'" : '';
 $sizeCond = $hasItemSizeCol     ? " OR i.size LIKE '%Special Cut%'" : '';
 
 $special_cut_orders = $pdo->query("
-    SELECT r.*, c.company_name,
+    SELECT r.*, c.company_name, COALESCE(r.shipping_address, c.shipping_address) AS effective_shipping_address,
            COALESCE(sb.name, b.name, 'Makati') AS branch,
            COALESCE(i.item_name, r.paper_item_name, 'Special Cut Item') AS item_name,
            COALESCE(i.sku, 'SPECIAL') AS sku
@@ -1216,12 +1381,13 @@ $qParams = [];
 if ($q_company !== '') { $whereSql .= ' AND r.company_id = :qh_cid'; $qParams[':qh_cid'] = (int)$q_company; }
 if ($q_status !== '') { $whereSql .= ' AND r.status = :qh_st'; $qParams[':qh_st'] = $q_status; }
 if ($q_search !== '') {
-    $whereSql .= ' AND (c.company_name LIKE :qh_s1 OR r.batch_reference LIKE :qh_s2 OR i.item_name LIKE :qh_s3 OR r.paper_item_name LIKE :qh_s4)';
+    $whereSql .= ' AND (c.company_name LIKE :qh_s1 OR r.batch_reference LIKE :qh_s2 OR i.item_name LIKE :qh_s3 OR r.paper_item_name LIKE :qh_s4 OR COALESCE(r.shipping_address, c.shipping_address) LIKE :qh_s5)';
     $like = '%' . $q_search . '%';
     $qParams[':qh_s1'] = $like;
     $qParams[':qh_s2'] = $like;
     $qParams[':qh_s3'] = $like;
     $qParams[':qh_s4'] = $like;
+    $qParams[':qh_s5'] = $like;
 }
 
 $cStmt = $pdo->prepare("SELECT COUNT(*) FROM dbo.stock_requests r LEFT JOIN dbo.companies c ON r.company_id = c.id LEFT JOIN dbo.items i ON r.item_id = i.id {$whereSql}");
@@ -1229,7 +1395,7 @@ $cStmt->execute($qParams);
 $total_queries_pages = max(1, (int)ceil(((int)$cStmt->fetchColumn()) / $q_limit));
 
 $rStmt = $pdo->prepare("
-    SELECT r.*, c.company_name,
+    SELECT r.*, c.company_name, COALESCE(r.shipping_address, c.shipping_address) AS effective_shipping_address,
            COALESCE(i.item_name, r.paper_item_name, 'Special Cut') AS item_name,
            COALESCE(i.sku, 'SPECIAL') AS sku
     FROM dbo.stock_requests r
@@ -1247,7 +1413,6 @@ $rStmt->bindValue(':qh_lim', $q_limit, PDO::PARAM_INT);
 $rStmt->execute();
 $query_results = $rStmt->fetchAll(PDO::FETCH_ASSOC);
 
-// Fetch Makati notifications + any cross-branch stock transfer notifications with live request status
 $notifStmt = $pdo->prepare("
     SELECT TOP 40 n.*, sb.name AS source_branch_name, sr.status AS related_request_status
     FROM dbo.branch_notifications n
@@ -1288,6 +1453,8 @@ $recvSel = $hasReceivedByCol  ? 'r.received_by'  : 'CAST(NULL AS NVARCHAR(255)) 
 
 $ordersRows = $pdo->query("
     SELECT r.item_id, r.quantity, r.status, r.created_at, r.target_date, r.updated_at, r.priority,
+           r.request_type, r.is_auto_transfer, r.marking, r.purpose,
+           COALESCE(r.shipping_address, c.shipping_address) AS effective_shipping_address,
            {$apprSel}, {$shipSel}, {$confSel}, {$recvSel},
            c.company_name, COALESCE(sb.name, b.name, 'Makati') AS branch, r.requested_by
     FROM dbo.stock_requests r
@@ -1338,7 +1505,6 @@ foreach ($queue_requests as $q_req) {
     }
 }
 
-// Completed Items tab: ONLY completed or delivered orders
 $page_completed = isset($_GET['page_completed']) ? max(1, (int)$_GET['page_completed']) : 1;
 $limit_completed = 10;
 $offset_completed = ($page_completed - 1) * $limit_completed;
@@ -1351,7 +1517,8 @@ $completed_count = (int)$pdo->query("
 $total_pages_completed = max(1, (int)ceil($completed_count / $limit_completed));
 
 $compStmt = $pdo->prepare("
-    SELECT r.*, c.company_name, {$apprSel}, {$confSel}, {$shipSel}, {$recvSel},
+    SELECT r.*, c.company_name, COALESCE(r.shipping_address, c.shipping_address) AS effective_shipping_address,
+           {$apprSel}, {$confSel}, {$shipSel}, {$recvSel},
            COALESCE(sb.name, b.name, 'Makati') AS branch,
            COALESCE(i.item_name, r.paper_item_name, 'Special Cut Item') AS item_name,
            COALESCE(i.sku, 'SPECIAL') AS sku
@@ -1378,7 +1545,7 @@ if ($sort_stage1 === 'date_asc') {
 }
 
 $approved_orders = $pdo->query("
-    SELECT r.*, c.company_name,
+    SELECT r.*, c.company_name, COALESCE(r.shipping_address, c.shipping_address) AS effective_shipping_address,
            COALESCE(sb.name, b.name, 'Makati') AS branch,
            COALESCE(i.item_name, r.paper_item_name, 'Special Cut Item') AS item_name,
            COALESCE(i.sku, 'SPECIAL') AS sku
@@ -1392,7 +1559,7 @@ $approved_orders = $pdo->query("
 ")->fetchAll(PDO::FETCH_ASSOC);
 
 $scheduled_orders = $pdo->query("
-    SELECT r.*, c.company_name,
+    SELECT r.*, c.company_name, COALESCE(r.shipping_address, c.shipping_address) AS effective_shipping_address,
            COALESCE(sb.name, b.name, 'Makati') AS branch,
            COALESCE(i.item_name, r.paper_item_name, 'Special Cut Item') AS item_name,
            COALESCE(i.sku, 'SPECIAL') AS sku
@@ -1406,7 +1573,7 @@ $scheduled_orders = $pdo->query("
 ")->fetchAll(PDO::FETCH_ASSOC);
 
 $shipped_orders = $pdo->query("
-    SELECT r.*, c.company_name,
+    SELECT r.*, c.company_name, COALESCE(r.shipping_address, c.shipping_address) AS effective_shipping_address,
            COALESCE(sb.name, b.name, 'Makati') AS branch,
            COALESCE(i.item_name, r.paper_item_name, 'Special Cut Item') AS item_name,
            COALESCE(i.sku, 'SPECIAL') AS sku
@@ -1771,9 +1938,11 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
         .badge-warning { background-color: var(--warning-bg); color: var(--warning); }
         .badge-danger { background-color: var(--danger-bg); color: var(--danger); }
         .badge-normal { background-color: #eff6ff; color: #2563eb; border: 1px solid #bfdbfe; }
+        .badge-replenish { background-color: #fff7ed; color: #c2410c; border: 1px solid #fdba74; font-weight: 700; }
         .badge-special { background-color: #fef08a; color: #854d0e; font-weight: 700; padding: 2px 5px; border-radius: 4px; font-size: 0.65rem; border: 1px solid #fde047; }
         .badge-mark { background-color: #f3e8ff; color: #6b21a8; border: 1px solid #d8b4fe; padding: 2px 5px; border-radius: 4px; font-size: 0.65rem; font-weight: 600; }
         .badge-co { color: #0369a1; font-size: 0.75rem; font-weight: 600; }
+        .ship-addr-text { color: #475569; font-size: 0.73rem; display: inline-block; margin-top: 2px; }
         .priority-rush { background-color: #fef2f2; color: #dc2626; border: 1px solid #fca5a5; font-weight: 700; }
         .priority-normal { background-color: #eff6ff; color: #2563eb; border: 1px solid #bfdbfe; }
         .priority-wait { background-color: #f1f5f9; color: #64748b; border: 1px solid #cbd5e1; }
@@ -2231,9 +2400,10 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
                                     <?php foreach ($queues_data as $req): ?>
                                         <?php
                                         $reqTypeStr  = (string)($req['request_type'] ?? 'STANDARD');
-                                        $isXfer      = in_array($reqTypeStr, ['AUTO_TRANSFER', 'MANUAL_TRANSFER'], true);
+                                        $isReplenish = isReplenishmentOrder($req);
                                         $srcBrLabel  = (string)($req['source_branch_name'] ?: ($req['branch_name'] ?? 'Makati'));
                                         $tgtBrLabel  = (string)($req['target_branch_name'] ?? 'Makati');
+                                        $shipAddr    = trim((string)($req['effective_shipping_address'] ?? ''));
                                         ?>
                                         <tr>
                                             <td style="text-align:center;">
@@ -2242,14 +2412,18 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
                                             <td><code><?php echo htmlspecialchars((string)($req['sku'] ?? 'N/A')); ?></code></td>
                                             <td>
                                                 <strong><?php echo htmlspecialchars((string)$req['item_name']); ?></strong>
-                                                <?php if ($isXfer): ?>
-                                                    <br><span class="badge badge-normal">🔄 Transfer: <?php echo htmlspecialchars($srcBrLabel); ?> → <?php echo htmlspecialchars($tgtBrLabel); ?></span>
+                                                <?php echo getReplenishmentBadgeHtml($req); ?>
+                                                <?php if ($isReplenish): ?>
+                                                    <br><small style="color:#c2410c;"><strong>Replenishment Request:</strong> <?php echo htmlspecialchars($srcBrLabel); ?> → <?php echo htmlspecialchars($tgtBrLabel); ?></small>
                                                 <?php endif; ?>
                                                 <br>
                                                 <small style="color:var(--text-muted);">
                                                     <?php echo !empty($req['company_name']) ? '<strong>' . htmlspecialchars((string)$req['company_name']) . '</strong> • ' : ''; ?>
                                                     <?php echo htmlspecialchars((string)($req['requested_by'] ?? '')); ?> (<?php echo htmlspecialchars($srcBrLabel); ?>)
                                                 </small>
+                                                <?php if ($shipAddr !== ''): ?>
+                                                    <br><span class="ship-addr-text">📍 Ship To: <?php echo htmlspecialchars($shipAddr); ?></span>
+                                                <?php endif; ?>
                                                 <?php if (!empty($req['care_of'])): ?>
                                                     <br><span class="badge-co">c/o <?php echo htmlspecialchars((string)$req['care_of']); ?></span>
                                                 <?php endif; ?>
@@ -2277,7 +2451,7 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
                                                 <?php if ((string)($req['status'] ?? '') === 'Pending' && $canAcceptStock): ?>
                                                     <div style="display:flex; flex-direction:column; gap:4px;">
                                                         <button type="submit" form="acceptForm_<?php echo (int)$req['id']; ?>" class="btn btn-success" style="padding:2px 7px; font-size:0.7rem;">
-                                                            <?php echo $isXfer ? '✓ Accept & Lock' : '✓ Accept'; ?>
+                                                            <?php echo $isReplenish ? '✓ Accept & Lock' : '✓ Accept'; ?>
                                                         </button>
                                                         <div style="display:inline-flex; gap:3px; align-items:center;">
                                                             <input type="text" form="rejectForm_<?php echo (int)$req['id']; ?>" name="rejection_reason" placeholder="Reason" required style="width:76px; padding:2px 5px; font-size:0.68rem; border:1px solid var(--border-color); border-radius:4px;">
@@ -2408,7 +2582,13 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
                             <tr>
                                 <td><code>#PRD-<?php echo (int)$pd['id']; ?></code></td>
                                 <td><code><?php echo htmlspecialchars((string)($pd['batch_reference'] ?? 'N/A')); ?></code></td>
-                                <td><strong><?php echo htmlspecialchars((string)$pd['item_name']); ?></strong></td>
+                                <td>
+                                    <strong><?php echo htmlspecialchars((string)$pd['item_name']); ?></strong>
+                                    <?php echo getReplenishmentBadgeHtml($pd); ?>
+                                    <?php if (!empty($pd['effective_shipping_address'])): ?>
+                                        <br><span class="ship-addr-text">📍 Ship To: <?php echo htmlspecialchars((string)$pd['effective_shipping_address']); ?></span>
+                                    <?php endif; ?>
+                                </td>
                                 <td><strong><?php echo number_format((int)($pd['quantity'] ?? 0)); ?></strong></td>
                                 <td><span class="badge <?php echo $isDone ? 'badge-success' : 'badge-warning'; ?>"><?php echo htmlspecialchars($isDone ? 'Done & For Delivery' : $pStat); ?></span></td>
                                 <td><span class="badge <?php echo $isDone ? 'badge-normal' : 'badge-warning'; ?>"><?php echo htmlspecialchars($oStat); ?></span></td>
@@ -2448,10 +2628,14 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
                         <?php foreach ($special_cut_orders as $sc): ?>
                             <tr>
                                 <td><code><?php echo htmlspecialchars((string)($sc['sku'] ?? 'SPECIAL')); ?></code></td>
-                                <td><strong><?php echo htmlspecialchars((string)$sc['item_name']); ?></strong></td>
+                                <td><strong><?php echo htmlspecialchars((string)$sc['item_name']); ?></strong><?php echo getReplenishmentBadgeHtml($sc); ?></td>
                                 <td><span class="badge-special">✂️ <?php echo htmlspecialchars((string)($sc['width'] ?? '')) . ' x ' . htmlspecialchars((string)($sc['height'] ?? '')) . ' ' . htmlspecialchars((string)($sc['unit'] ?? '')); ?></span></td>
                                 <td><code>#REQ-<?php echo (int)$sc['id']; ?></code></td>
-                                <td><span class="branch-badge"><?php echo htmlspecialchars((string)($sc['branch'] ?? 'Makati')); ?></span><?php if (!empty($sc['company_name'])): ?><br><small><?php echo htmlspecialchars((string)$sc['company_name']); ?></small><?php endif; ?></td>
+                                <td>
+                                    <span class="branch-badge"><?php echo htmlspecialchars((string)($sc['branch'] ?? 'Makati')); ?></span>
+                                    <?php if (!empty($sc['company_name'])): ?><br><small><?php echo htmlspecialchars((string)$sc['company_name']); ?></small><?php endif; ?>
+                                    <?php if (!empty($sc['effective_shipping_address'])): ?><br><span class="ship-addr-text">📍 <?php echo htmlspecialchars((string)$sc['effective_shipping_address']); ?></span><?php endif; ?>
+                                </td>
                                 <td><strong><?php echo htmlspecialchars((string)($sc['requested_by'] ?? '')); ?></strong><?php if (!empty($sc['care_of'])): ?><br><span class="badge-co">c/o <?php echo htmlspecialchars((string)$sc['care_of']); ?></span><?php endif; ?></td>
                                 <td><?php echo !empty($sc['marking']) ? '<span class="badge-mark">' . htmlspecialchars((string)$sc['marking']) . '</span>' : '-'; ?></td>
                                 <td><strong><?php echo number_format((int)($sc['quantity'] ?? 0)); ?></strong></td>
@@ -2486,7 +2670,7 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
                 </div>
                 <div class="excel-table-card">
                     <table class="excel-grid">
-                        <thead><tr><th>Tracking &amp; Window</th><th>Item</th><th>Schedule Date</th></tr></thead>
+                        <thead><tr><th>Tracking &amp; Window</th><th>Item &amp; Address</th><th>Schedule Date</th></tr></thead>
                         <tbody>
                             <?php if (empty($approved_orders)): ?>
                                 <tr><td colspan="3" style="text-align:center; color:var(--text-muted); padding:20px;">No pending items to schedule.</td></tr>
@@ -2498,7 +2682,13 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
                                             <code>#TRK-<?php echo (int)$req['id']; ?></code><br>
                                             <small style="color:var(--text-muted);">Allowed: <strong><?php echo htmlspecialchars($tf['min']); ?></strong> to <strong><?php echo htmlspecialchars($tf['max']); ?></strong></small>
                                         </td>
-                                        <td><strong><?php echo htmlspecialchars((string)$req['item_name']); ?></strong> (x<?php echo (int)$req['quantity']; ?>)</td>
+                                        <td>
+                                            <strong><?php echo htmlspecialchars((string)$req['item_name']); ?></strong> (x<?php echo (int)$req['quantity']; ?>)
+                                            <?php echo getReplenishmentBadgeHtml($req); ?>
+                                            <?php if (!empty($req['effective_shipping_address'])): ?>
+                                                <br><span class="ship-addr-text">📍 <?php echo htmlspecialchars((string)$req['effective_shipping_address']); ?></span>
+                                            <?php endif; ?>
+                                        </td>
                                         <td>
                                             <form method="POST" action="?tab=tracking" style="display:flex; flex-direction:column; gap:4px;">
                                                 <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
@@ -2524,7 +2714,7 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
                 <div class="toolbar"><h2 style="color:#059669;">📦 Stage 2: Ship Item</h2></div>
                 <div class="excel-table-card">
                     <table class="excel-grid">
-                        <thead><tr><th>Tracking &amp; Date</th><th>Item</th><th style="text-align:center;">Action</th></tr></thead>
+                        <thead><tr><th>Tracking &amp; Date</th><th>Item &amp; Address</th><th style="text-align:center;">Action</th></tr></thead>
                         <tbody>
                             <?php if (empty($scheduled_orders)): ?>
                                 <tr><td colspan="3" style="text-align:center; color:var(--text-muted); padding:20px;">No scheduled items ready.</td></tr>
@@ -2535,7 +2725,13 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
                                             <code>#TRK-<?php echo (int)$req['id']; ?></code><br>
                                             <small>Sched: <strong><?php echo htmlspecialchars((string)($req['scheduled_date'] ?? $req['target_date'] ?? '')); ?></strong></small>
                                         </td>
-                                        <td><strong><?php echo htmlspecialchars((string)$req['item_name']); ?></strong> (x<?php echo (int)$req['quantity']; ?>)</td>
+                                        <td>
+                                            <strong><?php echo htmlspecialchars((string)$req['item_name']); ?></strong> (x<?php echo (int)$req['quantity']; ?>)
+                                            <?php echo getReplenishmentBadgeHtml($req); ?>
+                                            <?php if (!empty($req['effective_shipping_address'])): ?>
+                                                <br><span class="ship-addr-text">📍 <?php echo htmlspecialchars((string)$req['effective_shipping_address']); ?></span>
+                                            <?php endif; ?>
+                                        </td>
                                         <td style="text-align:center;"><a href="<?php echo $self; ?>?action=ship_request&id=<?php echo (int)$req['id']; ?>" class="btn btn-success">Ship Out</a></td>
                                     </tr>
                                 <?php endforeach; ?>
@@ -2549,7 +2745,7 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
                 <div class="toolbar"><h2 style="color:#0369a1;">🚚 Stage 3: In Transit</h2></div>
                 <div class="excel-table-card">
                     <table class="excel-grid">
-                        <thead><tr><th>Tracking &amp; Status</th><th>Item</th><th>Delivery Confirmation</th></tr></thead>
+                        <thead><tr><th>Tracking &amp; Status</th><th>Item &amp; Address</th><th>Delivery Confirmation</th></tr></thead>
                         <tbody>
                             <?php if (empty($shipped_orders)): ?>
                                 <tr><td colspan="3" style="text-align:center; color:var(--text-muted); padding:20px;">No shipping records found.</td></tr>
@@ -2567,7 +2763,13 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
                                                 <br><small style="color:#0369a1;">Redelivery: <strong><?php echo htmlspecialchars((string)$req['redelivery_date']); ?></strong></small>
                                             <?php endif; ?>
                                         </td>
-                                        <td><strong><?php echo htmlspecialchars((string)$req['item_name']); ?></strong> (x<?php echo (int)$req['quantity']; ?>)</td>
+                                        <td>
+                                            <strong><?php echo htmlspecialchars((string)$req['item_name']); ?></strong> (x<?php echo (int)$req['quantity']; ?>)
+                                            <?php echo getReplenishmentBadgeHtml($req); ?>
+                                            <?php if (!empty($req['effective_shipping_address'])): ?>
+                                                <br><span class="ship-addr-text">📍 <?php echo htmlspecialchars((string)$req['effective_shipping_address']); ?></span>
+                                            <?php endif; ?>
+                                        </td>
                                         <td>
                                             <button type="button" class="btn btn-info" style="padding:4px 8px; font-size:0.72rem;"
                                                     onclick="openTransitModal(<?php echo (int)$req['id']; ?>, '<?php echo htmlspecialchars((string)$req['item_name'], ENT_QUOTES); ?>', '<?php echo htmlspecialchars((string)($req['delay_reason'] ?? ''), ENT_QUOTES); ?>', '<?php echo htmlspecialchars(str_replace(' ', 'T', substr((string)($req['redelivery_date'] ?? ''), 0, 16)), ENT_QUOTES); ?>')">
@@ -2601,9 +2803,10 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
                             <tr>
                                 <td><code>#TRK-<?php echo (int)$comp_item['id']; ?></code></td>
                                 <td>
-                                    <strong><?php echo htmlspecialchars((string)$comp_item['item_name']); ?></strong><br>
+                                    <strong><?php echo htmlspecialchars((string)$comp_item['item_name']); ?></strong><?php echo getReplenishmentBadgeHtml($comp_item); ?><br>
                                     <span class="branch-badge"><?php echo htmlspecialchars((string)($comp_item['branch'] ?? 'Makati')); ?></span>
                                     <?php if (!empty($comp_item['company_name'])): ?><br><small>🏢 <?php echo htmlspecialchars((string)$comp_item['company_name']); ?></small><?php endif; ?>
+                                    <?php if (!empty($comp_item['effective_shipping_address'])): ?><br><span class="ship-addr-text">📍 <?php echo htmlspecialchars((string)$comp_item['effective_shipping_address']); ?></span><?php endif; ?>
                                 </td>
                                 <td>
                                     <?php echo !empty($comp_item['marking']) ? '<span class="badge-mark">' . htmlspecialchars((string)$comp_item['marking']) . '</span>' : '<small style="color:var(--text-muted);">No Marking</small>'; ?>
@@ -2635,23 +2838,59 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
     <?php elseif ($tab === 'history'): ?>
         <header>
             <h1>Stock Request History &amp; Company Queries</h1>
-            <p>Add or import companies/customers and filter request history.</p>
+            <p>Manage companies/customers (including optional shipping address) and filter request history.</p>
         </header>
 
         <div class="catalog-grid">
             <div class="catalog-card">
-                <h4>Single Add Company / Customer</h4>
+                <h4>Add Company / Customer (Shipping Address is Optional)</h4>
                 <form method="POST" class="inline-form-row">
                     <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
-                    <input type="hidden" name="catalog_action" value="add_single_company">
+                    <input type="hidden" name="action" value="add_company_with_address">
                     <input type="number" name="external_customer_id" placeholder="Cust ID" style="width:90px;">
-                    <input type="text" name="company_name" placeholder="Company / Customer Name" required style="flex:1; min-width:150px;">
-                    <button type="submit" class="btn">+ Add</button>
+                    <input type="text" name="company_name" placeholder="Company / Customer Name" required style="flex:1; min-width:160px;">
+                    <input type="text" name="shipping_address" placeholder="Shipping Address (Optional)" style="flex:1.4; min-width:190px;">
+                    <button type="submit" class="btn">+ Add Company</button>
                 </form>
             </div>
+
+            <div class="catalog-card">
+                <h4>Companies / Customers Directory (Click Edit to Add or Update Shipping Address)</h4>
+                <div class="excel-table-card" style="max-height:220px; margin-bottom:0;">
+                    <table class="excel-grid">
+                        <thead><tr><th>Cust ID</th><th>Company / Customer Name</th><th>Shipping Address</th><th style="width:80px;">Action</th></tr></thead>
+                        <tbody>
+                            <?php if (empty($companies_list)): ?>
+                                <tr><td colspan="4" style="text-align:center; color:var(--text-muted); padding:16px;">No companies/customers yet.</td></tr>
+                            <?php else: ?>
+                                <?php foreach ($companies_list as $cmp): ?>
+                                    <tr>
+                                        <td><code><?php echo htmlspecialchars((string)($cmp['external_customer_id'] ?? 'N/A')); ?></code></td>
+                                        <td><strong><?php echo htmlspecialchars((string)$cmp['company_name']); ?></strong></td>
+                                        <td>
+                                            <?php if (!empty($cmp['shipping_address'])): ?>
+                                                <span><?php echo htmlspecialchars((string)$cmp['shipping_address']); ?></span>
+                                            <?php else: ?>
+                                                <small style="color:var(--text-muted);">No shipping address set (optional)</small>
+                                            <?php endif; ?>
+                                        </td>
+                                        <td>
+                                            <button type="button" class="btn btn-warning" style="padding:3px 7px; font-size:0.7rem;"
+                                                    onclick="openEditCompanyModal(<?php echo (int)$cmp['id']; ?>, '<?php echo htmlspecialchars((string)($cmp['external_customer_id'] ?? ''), ENT_QUOTES); ?>', '<?php echo htmlspecialchars((string)$cmp['company_name'], ENT_QUOTES); ?>', '<?php echo htmlspecialchars((string)($cmp['shipping_address'] ?? ''), ENT_QUOTES); ?>')">
+                                                Edit
+                                            </button>
+                                        </td>
+                                    </tr>
+                                <?php endforeach; ?>
+                            <?php endif; ?>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
             <div class="catalog-card">
                 <div class="toolbar" style="margin-bottom:8px;">
-                    <h4 style="margin-bottom:0;">Import Customers Excel / CSV (<code>CustomerID, CustomerName</code>)</h4>
+                    <h4 style="margin-bottom:0;">Import Customers Excel / CSV (<code>CustomerID, CustomerName, ShippingAddress</code>)</h4>
                     <a href="<?php echo $self; ?>?action=download_customer_template" class="btn btn-warning">⬇ Download Form Template (CSV/Excel)</a>
                 </div>
                 <form method="POST" enctype="multipart/form-data" class="inline-form-row">
@@ -2686,7 +2925,7 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
                     <option value="Completed" <?php echo $q_status === 'Completed' ? 'selected' : ''; ?>>Completed</option>
                     <option value="Rejected" <?php echo $q_status === 'Rejected' ? 'selected' : ''; ?>>Rejected</option>
                 </select>
-                <input type="text" name="q_search" value="<?php echo htmlspecialchars($q_search); ?>" placeholder="Search company, batch, item..." style="flex:1; min-width:160px;">
+                <input type="text" name="q_search" value="<?php echo htmlspecialchars($q_search); ?>" placeholder="Search company, address, batch, item..." style="flex:1; min-width:160px;">
                 <button type="submit" class="btn">Filter</button>
                 <a href="<?php echo $self; ?>?tab=history" class="btn btn-warning">Reset</a>
             </form>
@@ -2694,7 +2933,7 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
 
         <div class="excel-table-card">
             <table class="excel-grid">
-                <thead><tr><th>Req ID</th><th>Batch Ref</th><th>Company</th><th>Item Description</th><th>Requested By</th><th>Qty</th><th>Status</th><th>Timer</th></tr></thead>
+                <thead><tr><th>Req ID</th><th>Batch Ref</th><th>Company &amp; Shipping Address</th><th>Item Description</th><th>Requested By</th><th>Qty</th><th>Status</th><th>Timer</th></tr></thead>
                 <tbody>
                     <?php if (empty($query_results)): ?>
                         <tr><td colspan="8" style="text-align:center; color:var(--text-muted); padding:28px;">No matching request history records found.</td></tr>
@@ -2703,8 +2942,13 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
                             <tr>
                                 <td><code>#REQ-<?php echo (int)$qr['id']; ?></code></td>
                                 <td><code><?php echo htmlspecialchars((string)($qr['batch_reference'] ?? 'N/A')); ?></code></td>
-                                <td><strong><?php echo htmlspecialchars((string)($qr['company_name'] ?? 'N/A')); ?></strong></td>
-                                <td><strong><?php echo htmlspecialchars((string)$qr['item_name']); ?></strong></td>
+                                <td>
+                                    <strong><?php echo htmlspecialchars((string)($qr['company_name'] ?? 'N/A')); ?></strong>
+                                    <?php if (!empty($qr['effective_shipping_address'])): ?>
+                                        <br><span class="ship-addr-text">📍 <?php echo htmlspecialchars((string)$qr['effective_shipping_address']); ?></span>
+                                    <?php endif; ?>
+                                </td>
+                                <td><strong><?php echo htmlspecialchars((string)$qr['item_name']); ?></strong><?php echo getReplenishmentBadgeHtml($qr); ?></td>
                                 <td><?php echo htmlspecialchars((string)($qr['requested_by'] ?? '')); ?></td>
                                 <td><strong><?php echo number_format((int)($qr['quantity'] ?? 0)); ?></strong></td>
                                 <td><span class="badge badge-success"><?php echo htmlspecialchars((string)($qr['status'] ?? '')); ?></span></td>
@@ -2826,6 +3070,36 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
 
 </div>
 
+<!-- EDIT COMPANY / CUSTOMER MODAL (WITH SHIPPING ADDRESS) -->
+<div id="editCompanyModal" class="modal">
+    <div class="modal-content" style="max-width: 520px;">
+        <h3>Edit Company / Customer Details</h3>
+        <form action="?tab=history" method="POST">
+            <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
+            <input type="hidden" name="action" value="update_company_details">
+            <input type="hidden" name="company_id" id="edit_cmp_id">
+
+            <div class="form-group">
+                <label>Customer ID (Optional)</label>
+                <input type="number" name="external_customer_id" id="edit_cmp_ext_id" placeholder="e.g. 8317">
+            </div>
+            <div class="form-group">
+                <label>Company / Customer Name</label>
+                <input type="text" name="company_name" id="edit_cmp_name" required>
+            </div>
+            <div class="form-group">
+                <label>Shipping Address (Optional)</label>
+                <textarea name="shipping_address" id="edit_cmp_shipping_address" rows="3" placeholder="Enter street, building, city, or delivery address..."></textarea>
+            </div>
+
+            <div class="modal-actions">
+                <button type="button" class="btn btn-warning" onclick="closeModal('editCompanyModal')">Cancel</button>
+                <button type="submit" class="btn btn-success">Save Changes</button>
+            </div>
+        </form>
+    </div>
+</div>
+
 <!-- ORDER QUEUE & HISTORY MODAL -->
 <div id="viewOrdersModal" class="modal">
     <div class="modal-content" style="max-width: 800px;">
@@ -2933,7 +3207,7 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
     </div>
 </div>
 
-<!-- FILE A STOCK REQUEST MODAL (POP-UP WINDOW + MULTI-ITEM SUPPORT) -->
+<!-- FILE A STOCK REQUEST MODAL -->
 <div id="addRequestModal" class="modal">
     <div class="modal-content">
         <h3>File a Stock Request</h3>
@@ -3053,6 +3327,11 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
             <div class="form-group"><label>Or New Company Name</label><input type="text" name="new_company"></div>
 
             <div class="form-group">
+                <label>Shipping Address (Optional)</label>
+                <input type="text" name="shipping_address" placeholder="Optional — can also be added/edited later">
+            </div>
+
+            <div class="form-group">
                 <label>Purpose / Remarks</label>
                 <textarea name="purpose" rows="2" placeholder="e.g. Urgent customer order"></textarea>
             </div>
@@ -3065,7 +3344,7 @@ $next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD
     </div>
 </div>
 
-<!-- IN TRANSIT CONFIRMATION MODAL (DELIVERED OR DELAYED + REDELIVERY DATE/TIME) -->
+<!-- IN TRANSIT CONFIRMATION MODAL -->
 <div id="transitResolutionModal" class="modal">
     <div class="modal-content" style="max-width: 500px;">
         <h3>Confirm Transit Status</h3>
@@ -3119,6 +3398,14 @@ function toggleSelectAll(source) {
     }
 }
 
+function openEditCompanyModal(id, extId, name, shippingAddr) {
+    document.getElementById('edit_cmp_id').value = id;
+    document.getElementById('edit_cmp_ext_id').value = extId || '';
+    document.getElementById('edit_cmp_name').value = name || '';
+    document.getElementById('edit_cmp_shipping_address').value = shippingAddr || '';
+    openModal('editCompanyModal');
+}
+
 function viewItemOrders(itemId, itemName) {
     const orders = itemOrdersMap[itemId] || [];
     const newTbody = document.getElementById('viewOrdersNewTableBody');
@@ -3130,6 +3417,13 @@ function viewItemOrders(itemId, itemName) {
 
     orders.forEach(o => {
         const comp = o.company_name ? o.company_name : (o.branch || 'Branch');
+        const addrHtml = o.effective_shipping_address ? `<br><small style="color:#475569;">📍 ${o.effective_shipping_address}</small>` : '';
+        const isRepl = ['AUTO_TRANSFER', 'MANUAL_TRANSFER', 'REPLENISHMENT'].includes((o.request_type || '').toUpperCase())
+            || Number(o.is_auto_transfer) === 1
+            || /replenishment/i.test(o.marking || '')
+            || /replenishment/i.test(o.purpose || '');
+        const replBadge = isRepl ? ' <span class="badge badge-replenish">🔁 FOR REPLENISHMENT</span>' : '';
+
         const dateToUse = o.target_date || o.created_at;
         const dateObj = new Date(dateToUse);
         const formattedDate = Number.isNaN(dateObj.getTime())
@@ -3142,19 +3436,19 @@ function viewItemOrders(itemId, itemName) {
             else if (o.priority === '2-3 Days') prioBadge = '<span class="badge priority-normal">2-3 Days</span>';
 
             newHtml += `<tr>
-                <td style="text-align:center;">${prioBadge}</td>
+                <td style="text-align:center;">${prioBadge}${replBadge}</td>
                 <td style="white-space:nowrap;">${formattedDate}</td>
                 <td>
-                    <strong style="color:#1e293b;">${comp}</strong><br>
+                    <strong style="color:#1e293b;">${comp}</strong>${addrHtml}<br>
                     <small style="color:var(--text-muted);">Req by: ${o.requested_by || ''}</small>
                 </td>
                 <td style="text-align:center;"><strong>${o.quantity}</strong></td>
                 <td style="text-align:center;"><span class="badge badge-warning">Pending</span></td>
             </tr>`;
         } else {
-            let statBadge = '<span class="badge badge-success">' + (o.status || 'Done') + '</span>';
+            let statBadge = '<span class="badge badge-success">' + (o.status || 'Done') + '</span>' + replBadge;
             if (o.status === 'Rejected') {
-                statBadge = '<span class="badge badge-danger">Rejected</span>';
+                statBadge = '<span class="badge badge-danger">Rejected</span>' + replBadge;
             }
             if (o.approved_by) statBadge += `<br><small style="color:#0369a1;">Appr: ${o.approved_by}</small>`;
             if (o.confirmed_by) statBadge += `<br><small style="color:#d97706;">Conf: ${o.confirmed_by}</small>`;
@@ -3163,7 +3457,7 @@ function viewItemOrders(itemId, itemName) {
             prevHtml += `<tr>
                 <td style="white-space:nowrap;">${formattedDate}</td>
                 <td>
-                    <strong style="color:#1e293b;">${comp}</strong><br>
+                    <strong style="color:#1e293b;">${comp}</strong>${addrHtml}<br>
                     <small style="color:var(--text-muted);">Req by: ${o.requested_by || ''}</small>
                 </td>
                 <td style="text-align:center;"><strong>${o.quantity}</strong></td>
