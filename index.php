@@ -15,8 +15,11 @@ $error = '';
 
 if (isset($_GET['logout'])) {
     try {
+        $pdoLog = getDbConnection();
+        if (function_exists('ensurePortalSchema')) {
+            ensurePortalSchema($pdoLog);
+        }
         if (function_exists('logSecurityEvent')) {
-            $pdoLog = getDbConnection();
             logSecurityEvent($pdoLog, 'LOGOUT', 'User logged out from central hub.');
         }
     } catch (Throwable $ex) {
@@ -80,6 +83,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'login
                 }
                 $branchStr = trim((string)$rawBranch);
 
+                $branchIdVal = isset($user['branch_id']) && $user['branch_id'] !== null && (int)$user['branch_id'] > 0
+                    ? (int)$user['branch_id']
+                    : (function_exists('getBranchIdByName') && $branchStr !== '' ? getBranchIdByName($pdo, $branchStr) : null);
+
                 $_SESSION['logged_in'] = true;
                 $_SESSION['user_id']   = (int)$user['id'];
                 $_SESSION['username']  = (string)$user['username'];
@@ -87,9 +94,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'login
                 $_SESSION['name']      = (string)($user['firstname'] ?? $fullName);
                 $_SESSION['role']      = $roleVal;
                 $_SESSION['role_name'] = $roleVal;
-                $_SESSION['branch_id'] = isset($user['branch_id']) && $user['branch_id'] !== null
-                    ? (int)$user['branch_id']
-                    : null;
+                $_SESSION['branch_id'] = $branchIdVal;
                 $_SESSION['branch']    = $branchStr;
 
                 if (function_exists('logSecurityEvent')) {

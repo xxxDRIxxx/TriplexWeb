@@ -74,6 +74,37 @@ if (!function_exists('canViewSecurityLogs')) {
     }
 }
 
+if (!function_exists('requireBranchAccess')) {
+    function requireBranchAccess(PDO $pdo, string $requiredBranch, string $loginUrl): void
+    {
+        $reqClean = strtolower(trim($requiredBranch));
+        $branch   = normalizeSessionBranchString();
+        $role     = strtolower(trim((string)($_SESSION['role'] ?? $_SESSION['role_name'] ?? '')));
+        $isGlobal = in_array($role, ['admin', 'administrator', 'it support', 'it', 'it supp'], true);
+        $actor    = (string)($_SESSION['full_name'] ?? $_SESSION['name'] ?? $_SESSION['username'] ?? 'Guest');
+        $uri      = (string)($_SERVER['REQUEST_URI'] ?? '');
+
+        if (empty($_SESSION['logged_in'])) {
+            logSecurityEvent($pdo, 'UNAUTHORIZED_ACCESS', "Unauthenticated access attempt to {$requiredBranch} module ({$uri})");
+            header('Location: ' . $loginUrl);
+            exit;
+        }
+
+        if (!$isGlobal && strpos($branch, $reqClean) === false) {
+            logSecurityEvent(
+                $pdo,
+                'UNAUTHORIZED_ACCESS',
+                "Unauthorized access attempt to {$requiredBranch} module ({$uri}) by {$actor} (assigned branch: {$branch}, role: {$role})"
+            );
+            http_response_code(403);
+            die("<div style='font-family: sans-serif; padding: 24px; max-width: 540px; margin: 40px auto; background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; border-radius: 10px;'>
+                    <h3>Access Denied</h3>
+                    <p>Your account (<strong>" . e($actor) . "</strong>) is not authorized to access the <strong>" . e(ucfirst($requiredBranch)) . "</strong> module. This attempt has been logged.</p>
+                 </div>");
+        }
+    }
+}
+
 if (!function_exists('getItemReplenishmentPolicy')) {
     function getItemReplenishmentPolicy(string $itemName): string
     {
@@ -258,7 +289,7 @@ if (!function_exists('ensureNotificationSchema')) {
         ];
         foreach ($notifCols as [$table, $col, $def]) {
             $pdo->exec("
-                IF OBJECT_ID('{$table}', 'U') IS NULL AND COL_LENGTH('{$table}', '{$col}') IS NULL
+                IF OBJECT_ID('{$table}', 'U') IS NOT NULL AND COL_LENGTH('{$table}', '{$col}') IS NULL
                     ALTER TABLE {$table} ADD [{$col}] {$def};
             ");
         }

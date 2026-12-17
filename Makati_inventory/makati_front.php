@@ -85,32 +85,6 @@ if (!function_exists('formatMakatiOrderStatusBadge')) {
     }
 }
 
-// Keep items in the queue even when production is Done & For Delivery / Ready for Delivery
-if (!isset($queue_requests) || !is_array($queue_requests)) {
-    if (isset($pdo) && $pdo instanceof PDO) {
-        $queue_requests = $pdo->query("
-            SELECT r.*, c.company_name, COALESCE(r.shipping_address, c.shipping_address) AS effective_shipping_address,
-                   COALESCE(b.name, 'Makati') AS target_branch_name,
-                   COALESCE(sb.name, b.name, 'Makati') AS branch_name,
-                   COALESCE(sb.name, b.name, 'Makati') AS source_branch_name,
-                   COALESCE(i.item_name, r.paper_item_name, 'Special Cut Item') AS item_name,
-                   COALESCE(i.sku, 'SPECIAL') AS sku,
-                   COALESCE(i.quantity, 0) AS available_stock
-            FROM dbo.stock_requests r
-            LEFT JOIN dbo.items i ON r.item_id = i.id
-            LEFT JOIN dbo.companies c ON r.company_id = c.id
-            LEFT JOIN dbo.branches sb ON r.source_branch_id = sb.id
-            LEFT JOIN dbo.branches b ON r.branch_id = b.id
-            WHERE r.status LIKE 'Pending%'
-               OR r.production_status IN ('For Production', 'Done & For Delivery', 'Ready for Delivery')
-               OR r.status IN ('Ready for Delivery', 'Done & For Delivery')
-            ORDER BY CASE r.priority WHEN 'Rush' THEN 1 WHEN '2-3 Days' THEN 2 ELSE 3 END, r.id ASC
-        ")->fetchAll(PDO::FETCH_ASSOC);
-    } else {
-        $queue_requests = [];
-    }
-}
-
 $items                = (isset($items) && is_array($items)) ? $items : [];
 $regular_items        = (isset($regular_items) && is_array($regular_items)) ? $regular_items : [];
 $roll_items           = (isset($roll_items) && is_array($roll_items)) ? $roll_items : [];
@@ -134,70 +108,31 @@ $allBranchesList      = (isset($allBranchesList) && is_array($allBranchesList)) 
 $query_results        = (isset($query_results) && is_array($query_results)) ? $query_results : [];
 $branchNotifications  = (isset($branchNotifications) && is_array($branchNotifications)) ? $branchNotifications : [];
 $flashWarnings        = (isset($flashWarnings) && is_array($flashWarnings)) ? $flashWarnings : [];
+$production_items     = (isset($production_items) && is_array($production_items)) ? $production_items : [];
 
-// Needed quantity ONLY (never total ordered quantity) when available stock is not enough for ordered qty (or special cut)
-$production_items = [];
-foreach ($queue_requests as $q_req) {
-    $avail  = (int)($q_req['available_stock'] ?? 0);
-    $reqQty = (int)($q_req['quantity'] ?? 0);
-    $rType  = strtoupper((string)($q_req['request_type'] ?? 'STANDARD'));
-    $pStat  = (string)($q_req['production_status'] ?? '');
-    $oStat  = (string)($q_req['status'] ?? 'Pending');
-    $isProdDone = in_array($pStat, ['Done & For Delivery', 'Ready for Delivery', 'Completed', 'Delivered'], true)
-        || in_array($oStat, ['Done & For Delivery', 'Ready for Delivery', 'Completed', 'Delivered'], true);
-
-    if ($rType === 'SPECIAL' || $avail < $reqQty) {
-        $item_key  = !empty($q_req['item_id']) ? 'ITEM_' . $q_req['item_id'] : 'SPEC_' . $q_req['id'];
-        $dim_label = ($rType === 'SPECIAL') ? ' (' . ($q_req['width'] ?? '') . 'x' . ($q_req['height'] ?? '') . ' ' . ($q_req['unit'] ?? '') . ')' : '';
-        $neededQty = $isProdDone ? 0 : (($rType === 'SPECIAL') ? $reqQty : max(0, $reqQty - $avail));
-
-        if (!isset($production_items[$item_key])) {
-            $production_items[$item_key] = [
-                'name'            => ($q_req['item_name'] ?? 'Item') . $dim_label,
-                'sku'             => $q_req['sku'] ?? 'SPECIAL',
-                'type'            => $rType,
-                'requested_qty'   => $reqQty,
-                'available_stock' => $avail,
-                'needed_qty'      => $neededQty,
-                'shortage_qty'    => $neededQty,
-                'rush_count'      => (($q_req['priority'] ?? '') === 'Rush') ? 1 : 0,
-            ];
-        } else {
-            $production_items[$item_key]['requested_qty'] += $reqQty;
-            $production_items[$item_key]['needed_qty'] += $neededQty;
-            $production_items[$item_key]['shortage_qty'] = $production_items[$item_key]['needed_qty'];
-            if (($q_req['priority'] ?? '') === 'Rush') {
-                $production_items[$item_key]['rush_count']++;
-            }
-        }
-    }
-}
-
-$filterBranchId        = isset($filterBranchId) ? (int)$filterBranchId : 0;
-$total_queries_pages   = isset($total_queries_pages) ? (int)$total_queries_pages : 1;
-$q_page                = isset($q_page) ? (int)$q_page : 1;
-$q_company             = isset($q_company) ? (string)$q_company : '';
-$q_status              = isset($q_status) ? (string)$q_status : '';
-$q_search              = isset($q_search) ? (string)$q_search : '';
-$search_query          = isset($search_query) ? (string)$search_query : '';
-$msg                   = isset($msg) ? (string)$msg : '';
-$tab                   = isset($tab) ? (string)$tab : 'inventory';
-$self                  = isset($self) ? (string)$self : 'makati_front.php';
-$canSeeAllBranches     = !empty($canSeeAllBranches);
-$canAcceptStock        = !empty($canAcceptStock);
-$isAdminUser           = !empty($isAdminUser);
-$unseenNotifCount      = isset($unseenNotifCount) ? (int)$unseenNotifCount : 0;
-$activePersonnel       = isset($activePersonnel) ? (string)$activePersonnel : 'Makati Hub User';
-$page_completed        = isset($page_completed) ? (int)$page_completed : 1;
-$total_pages_completed = isset($total_pages_completed) ? (int)$total_pages_completed : 1;
-$completed_count       = isset($completed_count) ? (int)$completed_count : count($completed_orders);
-$sort_stage1           = isset($sort_stage1) ? (string)$sort_stage1 : 'priority';
-$pending_req_count     = isset($pending_req_count) ? (int)$pending_req_count : count($queues_data);
-$total_deducted_today  = isset($total_deducted_today) ? (int)$total_deducted_today : 0;
-$total_stock           = isset($total_stock) ? (int)$total_stock : 0;
-$next_preview_sku      = isset($next_preview_sku) ? (string)$next_preview_sku : 'TRX-000001';
-
-// Active For Production count excludes items that are Done & For Delivery / Ready for Delivery / Completed / Delivered
+$filterBranchId          = isset($filterBranchId) ? (int)$filterBranchId : 0;
+$total_queries_pages     = isset($total_queries_pages) ? (int)$total_queries_pages : 1;
+$q_page                  = isset($q_page) ? (int)$q_page : 1;
+$q_company               = isset($q_company) ? (string)$q_company : '';
+$q_status                = isset($q_status) ? (string)$q_status : '';
+$q_search                = isset($q_search) ? (string)$q_search : '';
+$search_query            = isset($search_query) ? (string)$search_query : '';
+$msg                     = isset($msg) ? (string)$msg : '';
+$tab                     = isset($tab) ? (string)$tab : 'inventory';
+$self                    = isset($self) ? (string)$self : 'makati_front.php';
+$canSeeAllBranches       = !empty($canSeeAllBranches);
+$canAcceptStock          = !empty($canAcceptStock);
+$isAdminUser             = !empty($isAdminUser);
+$unseenNotifCount        = isset($unseenNotifCount) ? (int)$unseenNotifCount : 0;
+$activePersonnel         = isset($activePersonnel) ? (string)$activePersonnel : 'Makati Hub User';
+$page_completed          = isset($_GET['page_completed']) ? max(1, (int)$_GET['page_completed']) : 1;
+$total_pages_completed   = isset($total_pages_completed) ? (int)$total_pages_completed : 1;
+$completed_count         = isset($completed_count) ? (int)$completed_count : count($completed_orders);
+$sort_stage1             = isset($sort_stage1) ? (string)$sort_stage1 : 'priority';
+$pending_req_count       = isset($pending_req_count) ? (int)$pending_req_count : count($queues_data);
+$total_deducted_today    = isset($total_deducted_today) ? (int)$total_deducted_today : 0;
+$total_stock             = isset($total_stock) ? (int)$total_stock : 0;
+$next_preview_sku        = isset($next_preview_sku) ? (string)$next_preview_sku : 'TRX-000001';
 $active_prod_badge_count = count($ongoing_production);
 ?>
 <!DOCTYPE html>
@@ -451,6 +386,13 @@ $active_prod_badge_count = count($ongoing_production);
         .btn-warning:hover { background-color: #f8fafc; }
         .btn-info { background-color: #0284c7; color: #ffffff; }
         .btn-info:hover { background-color: #0369a1; }
+        .btn-disabled, .btn:disabled {
+            background-color: #cbd5e1 !important;
+            color: #475569 !important;
+            cursor: not-allowed !important;
+            opacity: 0.65;
+            box-shadow: none;
+        }
 
         .catalog-grid { display: grid; grid-template-columns: 1fr; gap: 16px; margin-bottom: 16px; }
         .catalog-card { background: var(--card-bg); border: 1px solid var(--border-color); border-radius: var(--radius); padding: 14px; }
@@ -820,7 +762,7 @@ $active_prod_badge_count = count($ongoing_production);
 
     <?php if (!empty($flashWarnings)): ?>
         <div class="alert alert-warning no-print">
-            <strong>Shortage / Routing Notice:</strong>
+            <strong>Shortage / Replenishment Notice:</strong>
             <ul style="margin-left:18px; margin-top:4px;">
                 <?php foreach ($flashWarnings as $fw): ?><li><?php echo htmlspecialchars((string)$fw); ?></li><?php endforeach; ?>
             </ul>
@@ -958,7 +900,7 @@ $active_prod_badge_count = count($ongoing_production);
     <?php elseif ($tab === 'queues'): ?>
         <header>
             <h1>3-Screen Live Operations Dashboard (Makati)</h1>
-            <p>1st Screen: Queue List (1 entry per order transaction; stays in queue with updated status when production is done) | 2nd Screen: Live Stock Viewer | 3rd Screen: Needed Qty Only.</p>
+            <p>Orders stay grouped by Order/Batch Ref and can only be approved once replenishment is confirmed on For Production and inventory covers all items in the order. Approving moves the order to Shipping &amp; Tracking.</p>
         </header>
 
         <div class="three-screen-container">
@@ -972,7 +914,7 @@ $active_prod_badge_count = count($ongoing_production);
                         <h2>1st: Queue List (<?php echo count($queues_data); ?>)</h2>
                         <div style="display:flex; gap:4px;">
                             <?php if (!empty($queues_data) && $canAcceptStock): ?>
-                                <button type="submit" class="btn btn-success" style="padding:5px 8px; font-size:0.75rem;" onclick="return confirm('Approve all selected?')">✓ Approve</button>
+                                <button type="submit" class="btn btn-success" style="padding:5px 8px; font-size:0.75rem;" onclick="return confirm('Approve all selected eligible orders?')">✓ Approve Selected</button>
                             <?php endif; ?>
                             <button type="button" class="btn" style="padding:5px 8px; font-size:0.75rem;" onclick="openModal('addRequestModal')">+ New</button>
                         </div>
@@ -1010,22 +952,23 @@ $active_prod_badge_count = count($ongoing_production);
                                                 'item_name'       => (string)($req['item_name'] ?? 'Item'),
                                                 'quantity'        => (int)($req['quantity'] ?? 0),
                                                 'available_stock' => (int)($req['available_stock'] ?? 0),
+                                                'shortfall'       => max(0, (int)($req['quantity'] ?? 0) - (int)($req['available_stock'] ?? 0)),
                                             ]];
                                         $totalOrderQty = !empty($req['total_qty']) ? (int)$req['total_qty'] : (int)($req['quantity'] ?? 0);
-                                        $prodStatusVal = (string)($req['production_status'] ?? '');
-                                        $rawStatusVal  = (string)($req['status'] ?? 'Pending');
-                                        $isProdDone    = in_array($prodStatusVal, ['Done & For Delivery', 'Ready for Delivery', 'Completed', 'Delivered'], true)
-                                            || in_array($rawStatusVal, ['Done & For Delivery', 'Ready for Delivery'], true);
 
-                                        $orderStatusText = (string)($req['order_status'] ?? 'Pending');
-                                        $needsMoreFlag = (!$isProdDone) && (($orderStatusText === 'Pending & Need More Stocks') || !empty($req['needs_more_stocks']));
-                                        $displayStatus = $isProdDone
-                                            ? ($prodStatusVal !== '' ? $prodStatusVal : $rawStatusVal)
-                                            : ($needsMoreFlag ? 'Pending & Need More Stocks' : 'Pending');
+                                        $hasPendingProd  = !empty($req['has_pending_prod']);
+                                        $needsMoreFlag   = !empty($req['needs_more_stocks']);
+                                        $shortfallTotal  = (int)($req['max_shortfall'] ?? 0);
+                                        $canApproveOrder = (!$hasPendingProd && !$needsMoreFlag);
+                                        $displayStatus   = $needsMoreFlag ? 'Pending & Need More Stocks' : 'Pending';
                                         ?>
                                         <tr>
                                             <td style="text-align:center;">
-                                                <input type="checkbox" name="request_ids[]" value="<?php echo (int)$req['id']; ?>" class="rowCheckbox">
+                                                <input type="checkbox"
+                                                       name="request_ids[]"
+                                                       value="<?php echo (int)$req['id']; ?>"
+                                                       class="rowCheckbox"
+                                                       <?php echo $canApproveOrder ? '' : 'disabled title="Cannot approve until replenishment is confirmed on For Production and inventory covers the order"'; ?>>
                                             </td>
                                             <td><code><?php echo htmlspecialchars((string)($req['batch_ref_display'] ?? $req['batch_reference'] ?? ('#REQ-' . (int)$req['id']))); ?></code></td>
                                             <td>
@@ -1033,7 +976,12 @@ $active_prod_badge_count = count($ongoing_production);
                                                     <div style="margin-bottom:4px;">
                                                         <code><?php echo htmlspecialchars((string)$line['sku']); ?></code>
                                                         <strong><?php echo htmlspecialchars((string)$line['item_name']); ?></strong>
-                                                        <small style="color:var(--text-muted);">(x<?php echo (int)$line['quantity']; ?> vs Stock: <?php echo (int)$line['available_stock']; ?>)</small>
+                                                        <small style="color:<?php echo ((int)$line['available_stock'] < (int)$line['quantity']) ? '#dc2626' : 'var(--text-muted)'; ?>;">
+                                                            (Ordered: <?php echo (int)$line['quantity']; ?> | Avail: <?php echo (int)$line['available_stock']; ?>)
+                                                        </small>
+                                                        <?php if (!empty($line['prod_done'])): ?>
+                                                            <span class="badge badge-success" style="margin-left:3px;">Replenished</span>
+                                                        <?php endif; ?>
                                                     </div>
                                                 <?php endforeach; ?>
                                                 <?php echo getReplenishmentBadgeHtml($req); ?>
@@ -1065,39 +1013,39 @@ $active_prod_badge_count = count($ongoing_production);
                                             </td>
                                             <td style="text-align:center;"><strong><?php echo number_format($totalOrderQty); ?></strong></td>
                                             <td>
-                                                <?php if ($isProdDone): ?>
-                                                    <span class="badge badge-success"><?php echo htmlspecialchars($displayStatus); ?></span>
-                                                <?php elseif ($needsMoreFlag): ?>
+                                                <?php if ($needsMoreFlag): ?>
                                                     <span class="badge badge-danger">Pending &amp; Need More Stocks</span>
+                                                <?php elseif ($canApproveOrder): ?>
+                                                    <span class="badge badge-success">Ready for Approval</span>
                                                 <?php else: ?>
-                                                    <span class="badge badge-warning">Pending</span>
-                                                <?php endif; ?>
-                                                <?php if (!empty($req['is_locked']) && !empty($req['accepted_by_branch_name'])): ?>
-                                                    <br><span class="badge badge-success" style="margin-top:3px;">🔒 <?php echo htmlspecialchars((string)$req['accepted_by_branch_name']); ?></span>
+                                                    <span class="badge badge-warning"><?php echo htmlspecialchars($displayStatus); ?></span>
                                                 <?php endif; ?>
                                             </td>
                                             <td>
-                                                <?php if (!$isProdDone && strpos($rawStatusVal, 'Pending') === 0 && $canAcceptStock): ?>
+                                                <?php if ($canAcceptStock): ?>
                                                     <div style="display:flex; flex-direction:column; gap:4px;">
-                                                        <button type="submit" form="acceptForm_<?php echo (int)$req['id']; ?>" class="btn btn-success" style="padding:2px 7px; font-size:0.7rem;">
-                                                            <?php echo $isReplenish ? '✓ Accept & Lock' : '✓ Accept'; ?>
-                                                        </button>
+                                                        <?php if ($canApproveOrder): ?>
+                                                            <button type="submit" form="acceptForm_<?php echo (int)$req['id']; ?>" class="btn btn-success" style="padding:3px 8px; font-size:0.7rem;">
+                                                                <?php echo $isReplenish ? '✓ Accept & Lock' : '✓ Approve'; ?>
+                                                            </button>
+                                                        <?php else: ?>
+                                                            <button type="button"
+                                                                    class="btn btn-disabled"
+                                                                    disabled
+                                                                    aria-disabled="true"
+                                                                    style="padding:3px 8px; font-size:0.68rem;"
+                                                                    title="Cannot approve: confirm replenishment on For Production first (Shortfall: <?php echo $shortfallTotal; ?>).">
+                                                                <?php echo $needsMoreFlag ? "Shortfall: {$shortfallTotal}" : 'Await For Production Done'; ?>
+                                                            </button>
+                                                        <?php endif; ?>
+
                                                         <div style="display:inline-flex; gap:3px; align-items:center;">
                                                             <input type="text" form="rejectForm_<?php echo (int)$req['id']; ?>" name="rejection_reason" placeholder="Reason" required style="width:76px; padding:2px 5px; font-size:0.68rem; border:1px solid var(--border-color); border-radius:4px;">
                                                             <button type="submit" form="rejectForm_<?php echo (int)$req['id']; ?>" class="btn btn-danger" style="padding:2px 6px; font-size:0.7rem;">✕</button>
                                                         </div>
                                                     </div>
-                                                <?php elseif ($isAdminUser): ?>
-                                                    <div style="display:inline-flex; gap:3px; align-items:center;">
-                                                        <select form="unlockForm_<?php echo (int)$req['id']; ?>" name="override_branch_id" style="padding:2px; font-size:0.68rem; border:1px solid var(--border-color); border-radius:4px;">
-                                                            <?php foreach ($allBranchesList as $ab): ?>
-                                                                <option value="<?php echo (int)$ab['id']; ?>"><?php echo htmlspecialchars((string)$ab['name']); ?></option>
-                                                            <?php endforeach; ?>
-                                                        </select>
-                                                        <button type="submit" form="unlockForm_<?php echo (int)$req['id']; ?>" class="btn btn-warning" style="padding:2px 5px; font-size:0.68rem;">Unlock</button>
-                                                    </div>
                                                 <?php else: ?>
-                                                    <span class="badge <?php echo $isProdDone ? 'badge-success' : 'badge-normal'; ?>"><?php echo htmlspecialchars($displayStatus); ?></span>
+                                                    <span class="badge badge-normal"><?php echo htmlspecialchars($displayStatus); ?></span>
                                                 <?php endif; ?>
                                             </td>
                                         </tr>
@@ -1117,11 +1065,6 @@ $active_prod_badge_count = count($ongoing_production);
                     <form id="rejectForm_<?php echo (int)$req['id']; ?>" action="<?php echo $self; ?>" method="POST" style="display:none;">
                         <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
                         <input type="hidden" name="action" value="reject_request">
-                        <input type="hidden" name="req_id" value="<?php echo (int)$req['id']; ?>">
-                    </form>
-                    <form id="unlockForm_<?php echo (int)$req['id']; ?>" action="<?php echo $self; ?>" method="POST" style="display:none;">
-                        <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
-                        <input type="hidden" name="action" value="admin_unlock_request">
                         <input type="hidden" name="req_id" value="<?php echo (int)$req['id']; ?>">
                     </form>
                 <?php endforeach; ?>
@@ -1192,7 +1135,7 @@ $active_prod_badge_count = count($ongoing_production);
     <?php elseif ($tab === 'production'): ?>
         <header>
             <h1>For Production (Bookpaper &amp; Carbonless — Makati)</h1>
-            <p>Shows only the needed quantity per production item. Marking Done &amp; For Delivery moves the item to Completed, updates its queue status without removing it from the queue, and updates the tab counter.</p>
+            <p>Confirming <strong>Done &amp; For Delivery</strong> credits replenished stock into inventory and returns the order to <strong>Queue &amp; Production</strong> so the Approve button can be unlocked without moving straight to Shipping &amp; Tracking.</p>
         </header>
 
         <div class="toolbar">
@@ -1234,7 +1177,7 @@ $active_prod_badge_count = count($ongoing_production);
                                         <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars((string)$_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8'); ?>">
                                         <input type="hidden" name="action" value="mark_ready_for_delivery">
                                         <input type="hidden" name="prod_req_id" value="<?php echo (int)$pd['id']; ?>">
-                                        <button type="submit" class="btn btn-success" style="padding:3px 8px; font-size:0.72rem;">Done &amp; For Delivery</button>
+                                        <button type="submit" class="btn btn-success" style="padding:3px 8px; font-size:0.72rem;">Done &amp; For Delivery (+<?php echo $neededVal; ?> Stock)</button>
                                     </form>
                                 </td>
                             </tr>
@@ -1259,7 +1202,7 @@ $active_prod_badge_count = count($ongoing_production);
                         <?php foreach ($completed_production as $cp): ?>
                             <?php
                             $cPStat = (string)($cp['prod_status_label'] ?? $cp['production_status'] ?? 'Done & For Delivery');
-                            $cOStat = (string)($cp['order_status_label'] ?? $cp['status'] ?? 'Ready for Delivery');
+                            $cOStat = (string)($cp['order_status_label'] ?? $cp['status'] ?? 'Pending');
                             ?>
                             <tr>
                                 <td><code>#PRD-<?php echo (int)$cp['id']; ?></code></td>
@@ -1340,23 +1283,33 @@ $active_prod_badge_count = count($ongoing_production);
                 </div>
                 <div class="excel-table-card">
                     <table class="excel-grid">
-                        <thead><tr><th>Tracking &amp; Window</th><th>Item &amp; Address</th><th>Schedule Date</th></tr></thead>
+                        <thead><tr><th>Tracking &amp; Window</th><th>Items &amp; Address</th><th>Schedule Date</th></tr></thead>
                         <tbody>
                             <?php if (empty($approved_orders)): ?>
                                 <tr><td colspan="3" style="text-align:center; color:var(--text-muted); padding:20px;">No pending items to schedule.</td></tr>
                             <?php else: ?>
                                 <?php foreach ($approved_orders as $req): ?>
-                                    <?php $tf = getMakatiOrderTimeframe($req); ?>
+                                    <?php
+                                    $tf = getMakatiOrderTimeframe($req);
+                                    $orderLines = !empty($req['items_in_order']) && is_array($req['items_in_order'])
+                                        ? $req['items_in_order']
+                                        : [['sku' => (string)($req['sku'] ?? 'N/A'), 'item_name' => (string)($req['item_name'] ?? 'Item'), 'quantity' => (int)($req['quantity'] ?? 0)]];
+                                    ?>
                                     <tr>
                                         <td>
-                                            <code>#TRK-<?php echo (int)$req['id']; ?></code><br>
+                                            <code><?php echo htmlspecialchars((string)($req['batch_ref_display'] ?? ('#TRK-' . (int)$req['id']))); ?></code><br>
                                             <small style="color:var(--text-muted);">Allowed: <strong><?php echo htmlspecialchars($tf['min']); ?></strong> to <strong><?php echo htmlspecialchars($tf['max']); ?></strong></small>
                                         </td>
                                         <td>
-                                            <strong><?php echo htmlspecialchars((string)$req['item_name']); ?></strong> (x<?php echo (int)$req['quantity']; ?>)
+                                            <?php foreach ($orderLines as $ln): ?>
+                                                <div style="margin-bottom:3px;">
+                                                    <code><?php echo htmlspecialchars((string)$ln['sku']); ?></code>
+                                                    <strong><?php echo htmlspecialchars((string)$ln['item_name']); ?></strong> (x<?php echo (int)$ln['quantity']; ?>)
+                                                </div>
+                                            <?php endforeach; ?>
                                             <?php echo getReplenishmentBadgeHtml($req); ?>
                                             <?php if (!empty($req['effective_shipping_address'])): ?>
-                                                <br><span class="ship-addr-text">📍 <?php echo htmlspecialchars((string)$req['effective_shipping_address']); ?></span>
+                                                <span class="ship-addr-text">📍 <?php echo htmlspecialchars((string)$req['effective_shipping_address']); ?></span>
                                             <?php endif; ?>
                                         </td>
                                         <td>
@@ -1384,22 +1337,32 @@ $active_prod_badge_count = count($ongoing_production);
                 <div class="toolbar"><h2 style="color:#059669;">📦 Stage 2: Ship Item</h2></div>
                 <div class="excel-table-card">
                     <table class="excel-grid">
-                        <thead><tr><th>Tracking &amp; Date</th><th>Item &amp; Address</th><th style="text-align:center;">Action</th></tr></thead>
+                        <thead><tr><th>Tracking &amp; Date</th><th>Items &amp; Address</th><th style="text-align:center;">Action</th></tr></thead>
                         <tbody>
                             <?php if (empty($scheduled_orders)): ?>
                                 <tr><td colspan="3" style="text-align:center; color:var(--text-muted); padding:20px;">No scheduled items ready.</td></tr>
                             <?php else: ?>
                                 <?php foreach ($scheduled_orders as $req): ?>
+                                    <?php
+                                    $orderLines = !empty($req['items_in_order']) && is_array($req['items_in_order'])
+                                        ? $req['items_in_order']
+                                        : [['sku' => (string)($req['sku'] ?? 'N/A'), 'item_name' => (string)($req['item_name'] ?? 'Item'), 'quantity' => (int)($req['quantity'] ?? 0)]];
+                                    ?>
                                     <tr>
                                         <td>
-                                            <code>#TRK-<?php echo (int)$req['id']; ?></code><br>
+                                            <code><?php echo htmlspecialchars((string)($req['batch_ref_display'] ?? ('#TRK-' . (int)$req['id']))); ?></code><br>
                                             <small>Sched: <strong><?php echo htmlspecialchars((string)($req['scheduled_date'] ?? $req['target_date'] ?? '')); ?></strong></small>
                                         </td>
                                         <td>
-                                            <strong><?php echo htmlspecialchars((string)$req['item_name']); ?></strong> (x<?php echo (int)$req['quantity']; ?>)
+                                            <?php foreach ($orderLines as $ln): ?>
+                                                <div style="margin-bottom:3px;">
+                                                    <code><?php echo htmlspecialchars((string)$ln['sku']); ?></code>
+                                                    <strong><?php echo htmlspecialchars((string)$ln['item_name']); ?></strong> (x<?php echo (int)$ln['quantity']; ?>)
+                                                </div>
+                                            <?php endforeach; ?>
                                             <?php echo getReplenishmentBadgeHtml($req); ?>
                                             <?php if (!empty($req['effective_shipping_address'])): ?>
-                                                <br><span class="ship-addr-text">📍 <?php echo htmlspecialchars((string)$req['effective_shipping_address']); ?></span>
+                                                <span class="ship-addr-text">📍 <?php echo htmlspecialchars((string)$req['effective_shipping_address']); ?></span>
                                             <?php endif; ?>
                                         </td>
                                         <td style="text-align:center;"><a href="<?php echo $self; ?>?action=ship_request&id=<?php echo (int)$req['id']; ?>" class="btn btn-success">Ship Out</a></td>
@@ -1415,16 +1378,24 @@ $active_prod_badge_count = count($ongoing_production);
                 <div class="toolbar"><h2 style="color:#0369a1;">🚚 Stage 3: In Transit</h2></div>
                 <div class="excel-table-card">
                     <table class="excel-grid">
-                        <thead><tr><th>Tracking &amp; Status</th><th>Item &amp; Address</th><th>Delivery Confirmation</th></tr></thead>
+                        <thead><tr><th>Tracking &amp; Status</th><th>Items &amp; Address</th><th>Delivery Confirmation</th></tr></thead>
                         <tbody>
                             <?php if (empty($shipped_orders)): ?>
                                 <tr><td colspan="3" style="text-align:center; color:var(--text-muted); padding:20px;">No shipping records found.</td></tr>
                             <?php else: ?>
                                 <?php foreach ($shipped_orders as $req): ?>
-                                    <?php $isDelayed = ((string)($req['status'] ?? '') === 'Delayed'); ?>
+                                    <?php
+                                    $isDelayed = ((string)($req['status'] ?? '') === 'Delayed');
+                                    $orderLines = !empty($req['items_in_order']) && is_array($req['items_in_order'])
+                                        ? $req['items_in_order']
+                                        : [['sku' => (string)($req['sku'] ?? 'N/A'), 'item_name' => (string)($req['item_name'] ?? 'Item'), 'quantity' => (int)($req['quantity'] ?? 0)]];
+                                    $modalLabel = !empty($req['batch_reference'])
+                                        ? ('Batch ' . $req['batch_reference'] . ' (' . count($orderLines) . ' item(s))')
+                                        : (string)($req['item_name'] ?? 'Item');
+                                    ?>
                                     <tr>
                                         <td>
-                                            <code>#TRK-<?php echo (int)$req['id']; ?></code><br>
+                                            <code><?php echo htmlspecialchars((string)($req['batch_ref_display'] ?? ('#TRK-' . (int)$req['id']))); ?></code><br>
                                             <span class="badge <?php echo $isDelayed ? 'badge-danger' : 'badge-normal'; ?>"><?php echo htmlspecialchars((string)($req['status'] ?? 'Shipped')); ?></span>
                                             <?php if ($isDelayed && !empty($req['delay_reason'])): ?>
                                                 <br><small style="color:#dc2626;">Reason: <?php echo htmlspecialchars((string)$req['delay_reason']); ?></small>
@@ -1434,15 +1405,20 @@ $active_prod_badge_count = count($ongoing_production);
                                             <?php endif; ?>
                                         </td>
                                         <td>
-                                            <strong><?php echo htmlspecialchars((string)$req['item_name']); ?></strong> (x<?php echo (int)$req['quantity']; ?>)
+                                            <?php foreach ($orderLines as $ln): ?>
+                                                <div style="margin-bottom:3px;">
+                                                    <code><?php echo htmlspecialchars((string)$ln['sku']); ?></code>
+                                                    <strong><?php echo htmlspecialchars((string)$ln['item_name']); ?></strong> (x<?php echo (int)$ln['quantity']; ?>)
+                                                </div>
+                                            <?php endforeach; ?>
                                             <?php echo getReplenishmentBadgeHtml($req); ?>
                                             <?php if (!empty($req['effective_shipping_address'])): ?>
-                                                <br><span class="ship-addr-text">📍 <?php echo htmlspecialchars((string)$req['effective_shipping_address']); ?></span>
+                                                <span class="ship-addr-text">📍 <?php echo htmlspecialchars((string)$req['effective_shipping_address']); ?></span>
                                             <?php endif; ?>
                                         </td>
                                         <td>
                                             <button type="button" class="btn btn-info" style="padding:4px 8px; font-size:0.72rem;"
-                                                    onclick="openTransitModal(<?php echo (int)$req['id']; ?>, '<?php echo htmlspecialchars((string)$req['item_name'], ENT_QUOTES); ?>', '<?php echo htmlspecialchars((string)($req['delay_reason'] ?? ''), ENT_QUOTES); ?>', '<?php echo htmlspecialchars(str_replace(' ', 'T', substr((string)($req['redelivery_date'] ?? ''), 0, 16)), ENT_QUOTES); ?>')">
+                                                    onclick="openTransitModal(<?php echo (int)$req['id']; ?>, '<?php echo htmlspecialchars($modalLabel, ENT_QUOTES); ?>', '<?php echo htmlspecialchars((string)($req['delay_reason'] ?? ''), ENT_QUOTES); ?>', '<?php echo htmlspecialchars(str_replace(' ', 'T', substr((string)($req['redelivery_date'] ?? ''), 0, 16)), ENT_QUOTES); ?>')">
                                                 Confirm Status
                                             </button>
                                         </td>
@@ -1591,7 +1567,7 @@ $active_prod_badge_count = count($ongoing_production);
                     <option value="Scheduled" <?php echo $q_status === 'Scheduled' ? 'selected' : ''; ?>>Scheduled</option>
                     <option value="Shipped" <?php echo $q_status === 'Shipped' ? 'selected' : ''; ?>>Shipped</option>
                     <option value="Delayed" <?php echo $q_status === 'Delayed' ? 'selected' : ''; ?>>Delayed</option>
-                    <option value="Ready for Delivery" <?php echo $q_status === 'Ready for Delivery' ? 'selected' : ''; ?>>Ready for Delivery</option>
+                    <option value="Done & For Delivery" <?php echo $q_status === 'Done & For Delivery' ? 'selected' : ''; ?>>Done &amp; For Delivery</option>
                     <option value="Delivered" <?php echo $q_status === 'Delivered' ? 'selected' : ''; ?>>Delivered</option>
                     <option value="Completed" <?php echo $q_status === 'Completed' ? 'selected' : ''; ?>>Completed</option>
                     <option value="Rejected" <?php echo $q_status === 'Rejected' ? 'selected' : ''; ?>>Rejected</option>
@@ -1641,20 +1617,21 @@ $active_prod_badge_count = count($ongoing_production);
 
     <?php elseif ($tab === 'general_info'): ?>
         <header>
-            <h1>General Information Transaction</h1>
-            <p>Spreadsheet ledger tracking added stocks, requests, and deducted inventory stocks.</p>
+            <h1>General Information &amp; Security Audit Log</h1>
+            <p>Spreadsheet ledger tracking stock adjustments, requests, approvals, replenishment confirmations, and unauthorized access attempts.</p>
         </header>
         <div class="excel-table-card">
             <table class="excel-grid">
-                <thead><tr><th style="width:80px;">Log ID</th><th style="width:200px;">Transaction Type</th><th>Description / Details</th><th style="width:120px; text-align:right;">Qty Impact</th><th style="width:165px;">Timestamp</th></tr></thead>
+                <thead><tr><th style="width:80px;">Log ID</th><th style="width:220px;">Event / Transaction Type</th><th>Description / Details</th><th style="width:120px; text-align:right;">Qty Impact</th><th style="width:165px;">Timestamp</th></tr></thead>
                 <tbody>
                     <?php if (empty($git_logs)): ?>
                         <tr><td colspan="5" style="text-align:center; color:var(--text-muted); padding:28px;">No transaction logs recorded yet.</td></tr>
                     <?php else: ?>
                         <?php foreach ($git_logs as $log): ?>
+                            <?php $isSecAlert = stripos((string)($log['transaction_type'] ?? ''), 'UNAUTHORIZED') !== false; ?>
                             <tr>
                                 <td><code>#<?php echo (int)$log['id']; ?></code></td>
-                                <td><span class="badge badge-normal"><?php echo htmlspecialchars((string)$log['transaction_type']); ?></span></td>
+                                <td><span class="badge <?php echo $isSecAlert ? 'badge-danger' : 'badge-normal'; ?>"><?php echo htmlspecialchars((string)$log['transaction_type']); ?></span></td>
                                 <td><?php echo htmlspecialchars((string)$log['description']); ?></td>
                                 <td style="text-align:right;"><strong><?php echo (int)$log['quantity_change'] > 0 ? '+' . number_format((int)$log['quantity_change']) : number_format((int)$log['quantity_change']); ?></strong></td>
                                 <td><?php echo date('M d, Y h:i A', strtotime((string)$log['created_at'])); ?></td>
@@ -1741,7 +1718,7 @@ $active_prod_badge_count = count($ongoing_production);
 
 </div>
 
-<!-- EDIT COMPANY / CUSTOMER MODAL (WITH SHIPPING ADDRESS) -->
+<!-- EDIT COMPANY / CUSTOMER MODAL -->
 <div id="editCompanyModal" class="modal">
     <div class="modal-content" style="max-width: 520px;">
         <h3>Edit Company / Customer Details</h3>
@@ -2065,7 +2042,9 @@ const itemOrdersMap = <?php echo json_encode($item_orders_map, JSON_HEX_TAG | JS
 function toggleSelectAll(source) {
     const checkboxes = document.getElementsByClassName('rowCheckbox');
     for (let i = 0; i < checkboxes.length; i++) {
-        checkboxes[i].checked = source.checked;
+        if (!checkboxes[i].disabled) {
+            checkboxes[i].checked = source.checked;
+        }
     }
 }
 
@@ -2101,17 +2080,12 @@ function viewItemOrders(itemId, itemName) {
             ? (dateToUse || '')
             : dateObj.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
         const stLower = String(o.status || '').toLowerCase();
-        const isStillInQueue = stLower.indexOf('pending') === 0 || o.status === 'Ready for Delivery' || o.status === 'Done & For Delivery';
+        const isStillInQueue = stLower.indexOf('pending') === 0;
 
         if (isStillInQueue) {
             let prioBadge = '<span class="badge priority-wait">Wait</span>';
             if (o.priority === 'Rush') prioBadge = '<span class="badge priority-rush">RUSH</span>';
             else if (o.priority === '2-3 Days') prioBadge = '<span class="badge priority-normal">2-3 Days</span>';
-
-            const badgeCls = (o.status === 'Ready for Delivery' || o.status === 'Done & For Delivery') ? 'badge-success' : 'badge-warning';
-            const statusLabel = o.production_status && (o.status === 'Ready for Delivery' || o.status === 'Done & For Delivery')
-                ? o.production_status
-                : (o.status || 'Pending');
 
             newHtml += `<tr>
                 <td style="text-align:center;">${prioBadge}${replBadge}</td>
@@ -2121,7 +2095,7 @@ function viewItemOrders(itemId, itemName) {
                     <small style="color:var(--text-muted);">Req by: ${o.requested_by || ''}</small>
                 </td>
                 <td style="text-align:center;"><strong>${o.quantity}</strong></td>
-                <td style="text-align:center;"><span class="badge ${badgeCls}">${statusLabel}</span></td>
+                <td style="text-align:center;"><span class="badge badge-warning">${o.status || 'Pending'}</span></td>
             </tr>`;
         } else {
             let statBadge = '<span class="badge badge-success">' + (o.status || 'Done') + '</span>' + replBadge;
