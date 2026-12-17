@@ -8,6 +8,7 @@ if (session_status() === PHP_SESSION_NONE) {
 date_default_timezone_set('Asia/Manila');
 
 require_once __DIR__ . '/../config/db.php';
+require_once __DIR__ . '/../includes/auth.php';
 if (file_exists(__DIR__ . '/../includes/portal_helpers.php')) {
     require_once __DIR__ . '/../includes/portal_helpers.php';
 }
@@ -15,8 +16,8 @@ if (file_exists(__DIR__ . '/../includes/portal_helpers.php')) {
 // If already logged in with a valid Bicutan / Admin session, go straight to bicutan_front.php
 if (!empty($_SESSION['logged_in']) && ($_GET['action'] ?? '') !== 'logout') {
     $b = strtolower(trim((string)($_SESSION['branch'] ?? '')));
-    $r = strtolower(trim((string)($_SESSION['role'] ?? $_SESSION['role_name'] ?? '')));
-    if (strpos($b, 'bicutan') !== false || in_array($r, ['admin', 'it support', 'it', 'it supp'], true)) {
+    $bId = isset($_SESSION['branch_id']) ? (int)$_SESSION['branch_id'] : 0;
+    if (isGlobalRole() || $bId === 2 || strpos($b, 'bicutan') !== false) {
         $_SESSION['bicutan_last_activity'] = time();
         $_SESSION['last_activity'] = time();
         header('Location: bicutan_front.php');
@@ -143,7 +144,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $pdo->prepare($sql)->execute($params);
 
                 if (function_exists('logSecurityEvent')) {
-                    logSecurityEvent($pdo, 'USER_REGISTERED', "Self-registered Bicutan user '{$user}' pending approval", null, $user, 'Operations', 'Bicutan');
+                    logSecurityEvent($pdo, 'REGISTER_ACCOUNT', "Self-registered Bicutan user '{$user}' pending approval", null, $user, 'Operations', 'Bicutan');
                 }
                 $success = 'Registration submitted! Please wait for IT / Admin approval.';
             }
@@ -156,66 +157,79 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $stmt->execute([':u' => $username]);
         $userRow = $stmt->fetch(PDO::FETCH_ASSOC);
 
-        $approvedOk = true;
         if ($userRow) {
-            if (array_key_exists('is_approved', $userRow) && $userRow['is_approved'] !== null && (int)$userRow['is_approved'] !== 1) {
-                $approvedOk = false;
+            $roleVal       = trim((string)($userRow['role_name'] ?? $userRow['role'] ?? 'Operations'));
+            $userIsGlobal  = isGlobalRole($roleVal);
+            $userBranchId  = isset($userRow['branch_id']) && $userRow['branch_id'] !== null ? (int)$userRow['branch_id'] : null;
+            $rawUserBranch = $userRow['branch'] ?? '';
+            if (is_array($rawUserBranch)) {
+                $rawUserBranch = $rawUserBranch['name'] ?? $rawUserBranch['branch_name'] ?? '';
             }
-            if (array_key_exists('is_active', $userRow) && $userRow['is_active'] !== null && (int)$userRow['is_active'] !== 1) {
-                $approvedOk = false;
+            $userBranchStr = strtolower(trim((string)$rawUserBranch));
+            $canAccessBicutan = $userIsGlobal || ($userBranchId === 2) || (strpos($userBranchStr, 'bicutan') !== false);
+
+            $storedHash = (string)($userRow['password_hash'] ?? ($userRow['password'] ?? ''));
+
+            if (!$canAccessBicutan) {
+                $error = 'This account is not assigned to the Bicutan branch.';
+                if (function_exists('logSecurityEvent')) {
+                    logSecurityEvent($pdo, 'UNAUTHORIZED_ACCESS', "Unauthorized Bicutan login attempt by '{$username}' (branch: {$userBranchStr}, role: {$roleVal})", (int)$userRow['id'], $username, $roleVal, (string)$rawUserBranch);
+                }
+            } elseif (array_key_exists('is_approved', $userRow) && $userRow['is_approved'] !== null && (int)$userRow['is_approved'] !== 1) {
+                $error = 'Access Denied: Your account is still pending approval from the IT Department.';
+                if (function_exists('logSecurityEvent')) {
+                    logSecurityEvent($pdo, 'LOGIN_FAILED', "Unapproved Bicutan login attempt by '{$username}'", (int)$userRow['id'], $username, $roleVal, (string)$rawUserBranch);
+                }
+            } elseif (array_key_exists('is_active', $userRow) && $userRow['is_active'] !== null && (int)$userRow['is_active'] !== 1) {
+                $error = 'Access Denied: This account is inactive.';
+                if (function_exists('logSecurityEvent')) {
+                    logSecurityEvent($pdo, 'LOGIN_FAILED', "Inactive Bicutan login attempt by '{$username}'", (int)$userRow['id'], $username, $roleVal, (string)$rawUserBranch);
+                }
+            } elseif ($storedHash !== '' && password_verify($password, $storedHash)) {
+                session_regenerate_id(true);
+                $branchVal = trim((string)($rawUserBranch !== '' ? $rawUserBranch : 'Bicutan'));
+                $nameVal   = trim((string)($userRow['name'] ?? $userRow['username']));
+                $nowLogin  = time();
+
+                $_SESSION['logged_in'] = true;
+                $_SESSION['user_id']   = (int)$userRow['id'];
+                $_SESSION['username']  = (string)$userRow['username'];
+                $_SESSION['full_name'] = $nameVal;
+                $_SESSION['name']      = $nameVal;
+                $_SESSION['role']      = $roleVal;
+                $_SESSION['role_name'] = $roleVal;
+                $_SESSION['branch']    = $branchVal;
+                $_SESSION['branch_id'] = $userBranchId ?? (function_exists('getBranchIdByName') ? getBranchIdByName($pdo, $branchVal) : 2);
+                $_SESSION['bicutan_last_activity'] = $nowLogin;
+                $_SESSION['last_activity'] = $nowLogin;
+
+                if (function_exists('logSecurityEvent')) {
+                    logSecurityEvent(
+                        $pdo,
+                        'LOGIN_SUCCESS',
+                        "User '{$username}' signed in via Bicutan portal.",
+                        (int)$userRow['id'],
+                        (string)$userRow['username'],
+                        $roleVal,
+                        $branchVal
+                    );
+                }
+
+                session_write_close();
+                header('Location: bicutan_front.php');
+                exit;
+            } else {
+                $error = 'Invalid password.';
+                if (function_exists('logSecurityEvent')) {
+                    logSecurityEvent($pdo, 'LOGIN_FAILED', "Invalid password for Bicutan user '{$username}'", (int)$userRow['id'], $username, $roleVal, (string)$rawUserBranch);
+                }
             }
-        }
-
-        $storedHash = (string)($userRow['password_hash'] ?? ($userRow['password'] ?? ''));
-        if ($userRow && $approvedOk && $storedHash !== '' && password_verify($password, $storedHash)) {
-            session_regenerate_id(true);
-            $roleVal = trim((string)($userRow['role_name'] ?? $userRow['role'] ?? 'Operations'));
-            $branchVal = trim((string)($userRow['branch'] ?? 'Bicutan'));
-            $nameVal = trim((string)($userRow['name'] ?? $userRow['username']));
-            $nowLogin = time();
-
-            $_SESSION['logged_in'] = true;
-            $_SESSION['user_id']   = (int)$userRow['id'];
-            $_SESSION['username']  = (string)$userRow['username'];
-            $_SESSION['name']      = $nameVal;
-            $_SESSION['role']      = $roleVal;
-            $_SESSION['role_name'] = $roleVal;
-            $_SESSION['branch']    = $branchVal;
-            $_SESSION['branch_id'] = isset($userRow['branch_id']) && $userRow['branch_id'] !== null
-                ? (int)$userRow['branch_id']
-                : (function_exists('getBranchIdByName') ? getBranchIdByName($pdo, $branchVal) : 2);
-            $_SESSION['bicutan_last_activity'] = $nowLogin;
-            $_SESSION['last_activity'] = $nowLogin;
-
+        } else {
             if (function_exists('logSecurityEvent')) {
-                logSecurityEvent(
-                    $pdo,
-                    'LOGIN_SUCCESS',
-                    "User '{$username}' signed in via Bicutan portal.",
-                    (int)$userRow['id'],
-                    (string)$userRow['username'],
-                    $roleVal,
-                    $branchVal
-                );
+                logSecurityEvent($pdo, 'LOGIN_FAILED', "Unknown Bicutan username '{$username}'", null, $username, null, 'Bicutan');
             }
-
-            session_write_close();
-            header('Location: bicutan_front.php');
-            exit;
+            $error = 'No account found with that username.';
         }
-
-        if (function_exists('logSecurityEvent')) {
-            logSecurityEvent(
-                $pdo,
-                'LOGIN_FAILED',
-                "Failed login attempt for '{$username}' on Bicutan portal.",
-                null,
-                $username,
-                null,
-                'Bicutan'
-            );
-        }
-        $error = 'Invalid username, password, or account is not yet approved.';
     }
 }
 ?>

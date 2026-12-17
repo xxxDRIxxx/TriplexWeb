@@ -66,27 +66,6 @@ if (!function_exists('requireGlobalAdmin')) {
     }
 }
 
-if (!function_exists('requireBranchAccess')) {
-    function requireBranchAccess(int $requiredBranchId, string $redirectTo = '../index.php'): void
-    {
-        requireLogin($redirectTo);
-
-        if (isItOrAdminRole()) {
-            return;
-        }
-
-        $userBranchId = isset($_SESSION['branch_id']) && $_SESSION['branch_id'] !== null
-            ? (int)$_SESSION['branch_id']
-            : 0;
-
-        if ($userBranchId !== $requiredBranchId) {
-            http_response_code(403);
-            echo '<h3>403 Access Denied</h3><p>You do not have permission to access this branch.</p>';
-            exit;
-        }
-    }
-}
-
 if (!function_exists('e')) {
     function e(?string $value): string
     {
