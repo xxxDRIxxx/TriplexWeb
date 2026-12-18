@@ -136,6 +136,10 @@ function logBicutanTx(PDO $pdo, string $type, ?int $refId, string $desc, int $qt
             ':tx_d' => substr($desc, 0, 500),
             ':tx_q' => $qtyChange,
         ]);
+
+        if (function_exists('logSecurityEvent')) {
+            logSecurityEvent($pdo, $type, $desc);
+        }
     } catch (Throwable $e) {
         error_log('Bicutan log error: ' . $e->getMessage());
     }
@@ -476,13 +480,13 @@ function getCountdownBadge(array $req): string
     return '<span class="live-countdown" data-target="' . htmlspecialchars($targetDt, ENT_QUOTES, 'UTF-8') . '">...</span>';
 }
 
-function groupBicutanTrackingOrders(array $rows): array
+function groupRequestsByBatchReference(array $rows, string $fallbackPrefix = '#REQ-'): array
 {
     $grouped = [];
     foreach ($rows as $row) {
         $key = !empty($row['batch_reference'])
             ? (string)$row['batch_reference']
-            : ('SINGLE-' . (int)$row['id']);
+            : ($fallbackPrefix . (int)$row['id']);
 
         $qty = (int)($row['quantity'] ?? 0);
 
@@ -490,7 +494,7 @@ function groupBicutanTrackingOrders(array $rows): array
             $grouped[$key] = array_merge($row, [
                 'batch_ref_display' => !empty($row['batch_reference'])
                     ? (string)$row['batch_reference']
-                    : ('#TRK-' . (int)$row['id']),
+                    : ($fallbackPrefix . (int)$row['id']),
                 'items_in_order'    => [],
                 'request_ids'       => [],
                 'total_qty'         => 0,
@@ -508,6 +512,11 @@ function groupBicutanTrackingOrders(array $rows): array
     }
 
     return array_values($grouped);
+}
+
+function groupBicutanTrackingOrders(array $rows): array
+{
+    return groupRequestsByBatchReference($rows, '#TRK-');
 }
 
 // Downloadable CSV form templates
@@ -1928,7 +1937,7 @@ foreach ($qParams as $k => $v) {
 $rStmt->bindValue(':qh_off', $q_offset, PDO::PARAM_INT);
 $rStmt->bindValue(':qh_lim', $q_limit, PDO::PARAM_INT);
 $rStmt->execute();
-$query_results = $rStmt->fetchAll(PDO::FETCH_ASSOC);
+$query_results = groupRequestsByBatchReference($rStmt->fetchAll(PDO::FETCH_ASSOC), '#REQ-');
 
 $notifStmt = $pdo->prepare("
     SELECT TOP 40 n.*, sb.name AS source_branch_name, sr.status AS related_request_status
@@ -1950,3 +1959,193 @@ foreach ($branchNotifications as $bnRow) {
 }
 $flashWarnings    = $_SESSION['flash_shortage_warnings'] ?? [];
 unset($_SESSION['flash_shortage_warnings']);
+
+$regular_items = [];
+$roll_items = [];
+foreach ($items as $it) {
+    if (!empty($it['is_roll']) && (int)$it['is_roll'] === 1) {
+        $roll_items[] = $it;
+    } else {
+        $regular_items[] = $it;
+    }
+}
+
+$item_orders_map = [];
+$ordered_item_ids = [];
+$hasApprovedByCol  = $pdo->query("SELECT COL_LENGTH('dbo.stock_requests', 'approved_by')")->fetchColumn() !== null;
+$hasConfirmedByCol = $pdo->query("SELECT COL_LENGTH('dbo.stock_requests', 'confirmed_by')")->fetchColumn() !== null;
+$hasShippedByCol   = $pdo->query("SELECT COL_LENGTH('dbo.stock_requests', 'shipped_by')")->fetchColumn() !== null;
+$hasReceivedByCol  = $pdo->query("SELECT COL_LENGTH('dbo.stock_requests', 'received_by')")->fetchColumn() !== null;
+
+$apprSel = $hasApprovedByCol  ? 'r.approved_by'  : 'CAST(NULL AS NVARCHAR(255)) AS approved_by';
+$confSel = $hasConfirmedByCol ? 'r.confirmed_by' : 'CAST(NULL AS NVARCHAR(255)) AS confirmed_by';
+$shipSel = $hasShippedByCol   ? 'r.shipped_by'   : 'CAST(NULL AS NVARCHAR(255)) AS shipped_by';
+$recvSel = $hasReceivedByCol  ? 'r.received_by'  : 'CAST(NULL AS NVARCHAR(255)) AS received_by';
+
+$ordersRows = $pdo->query("
+    SELECT r.item_id, r.quantity, r.status, r.production_status, r.created_at, r.target_date, r.updated_at, r.priority,
+           {$apprSel}, {$shipSel}, {$confSel}, {$recvSel},
+           c.company_name, COALESCE(sb.name, b.name, 'Bicutan') AS branch, r.requested_by
+    FROM dbo.stock_requests r
+    LEFT JOIN dbo.companies c ON r.company_id = c.id
+    LEFT JOIN dbo.branches sb ON r.source_branch_id = sb.id
+    LEFT JOIN dbo.branches b ON r.branch_id = b.id
+    WHERE r.item_id IS NOT NULL
+    ORDER BY CASE r.priority WHEN 'Rush' THEN 1 WHEN '2-3 Days' THEN 2 ELSE 3 END, COALESCE(r.target_date, r.created_at) ASC
+")->fetchAll(PDO::FETCH_ASSOC);
+foreach ($ordersRows as $oRow) {
+    $iid = (int)$oRow['item_id'];
+    $item_orders_map[$iid][] = $oRow;
+    $ordered_item_ids[$iid] = true;
+}
+
+$stock_level_items = array_values(array_filter($items, static function (array $it) use ($ordered_item_ids): bool {
+    return isset($ordered_item_ids[(int)($it['id'] ?? 0)]);
+}));
+
+$production_items = [];
+foreach ($queue_requests as $q_req) {
+    $avail  = (int)($q_req['available_stock'] ?? 0);
+    $reqQty = (int)($q_req['quantity'] ?? 0);
+    $rType  = strtoupper((string)($q_req['request_type'] ?? 'STANDARD'));
+    $isProdDone = isBicutanProdDoneRow($q_req);
+
+    if ($rType === 'SPECIAL' || $avail < $reqQty) {
+        $item_key  = !empty($q_req['item_id']) ? 'ITEM_' . $q_req['item_id'] : 'SPEC_' . $q_req['id'];
+        $dim_label = ($rType === 'SPECIAL') ? ' (' . ($q_req['width'] ?? '') . 'x' . ($q_req['height'] ?? '') . ' ' . ($q_req['unit'] ?? '') . ')' : '';
+        $neededQty = $isProdDone ? 0 : (($rType === 'SPECIAL') ? $reqQty : max(0, $reqQty - $avail));
+
+        if (!isset($production_items[$item_key])) {
+            $production_items[$item_key] = [
+                'name'            => ($q_req['item_name'] ?? 'Item') . $dim_label,
+                'sku'             => $q_req['sku'] ?? 'SPECIAL',
+                'type'            => $rType,
+                'requested_qty'   => $reqQty,
+                'available_stock' => $avail,
+                'needed_qty'      => $neededQty,
+                'shortage_qty'    => $neededQty,
+                'rush_count'      => (($q_req['priority'] ?? '') === 'Rush') ? 1 : 0,
+            ];
+        } else {
+            $production_items[$item_key]['requested_qty'] += $reqQty;
+            $production_items[$item_key]['needed_qty'] += $neededQty;
+            $production_items[$item_key]['shortage_qty'] = $production_items[$item_key]['needed_qty'];
+            if (($q_req['priority'] ?? '') === 'Rush') {
+                $production_items[$item_key]['rush_count']++;
+            }
+        }
+    }
+}
+
+$page_completed = isset($_GET['page_completed']) ? max(1, (int)$_GET['page_completed']) : 1;
+$limit_completed = 10;
+$offset_completed = ($page_completed - 1) * $limit_completed;
+
+$completed_count = (int)$pdo->query("
+    SELECT COUNT(*)
+    FROM dbo.stock_requests
+    WHERE status IN ('Completed', 'Delivered')
+")->fetchColumn();
+$total_pages_completed = max(1, (int)ceil($completed_count / $limit_completed));
+
+$compStmt = $pdo->prepare("
+    SELECT r.*, c.company_name, {$apprSel}, {$confSel}, {$shipSel}, {$recvSel},
+           COALESCE(sb.name, b.name, 'Makati Bicutan Hub') AS branch,
+           COALESCE(i.item_name, r.paper_item_name, 'Special Cut Item') AS item_name,
+           COALESCE(i.sku, 'SPECIAL') AS sku
+    FROM dbo.stock_requests r
+    LEFT JOIN dbo.companies c ON r.company_id = c.id
+    LEFT JOIN dbo.items i ON r.item_id = i.id
+    LEFT JOIN dbo.branches sb ON r.source_branch_id = sb.id
+    LEFT JOIN dbo.branches b ON r.branch_id = b.id
+    WHERE r.status IN ('Completed', 'Delivered')
+    ORDER BY r.updated_at DESC
+    OFFSET :off ROWS FETCH NEXT :lim ROWS ONLY
+");
+$compStmt->bindValue(':off', $offset_completed, PDO::PARAM_INT);
+$compStmt->bindValue(':lim', $limit_completed, PDO::PARAM_INT);
+$compStmt->execute();
+$completed_orders = groupRequestsByBatchReference($compStmt->fetchAll(PDO::FETCH_ASSOC), '#TRK-');
+
+$sort_stage1 = $_GET['sort_stage1'] ?? 'priority';
+$stage1Order = "CASE r.priority WHEN 'Rush' THEN 1 WHEN '2-3 Days' THEN 2 ELSE 3 END, COALESCE(r.target_date, r.created_at) ASC";
+if ($sort_stage1 === 'date_asc') {
+    $stage1Order = "COALESCE(r.target_date, r.created_at) ASC, CASE r.priority WHEN 'Rush' THEN 1 WHEN '2-3 Days' THEN 2 ELSE 3 END";
+} elseif ($sort_stage1 === 'date_desc') {
+    $stage1Order = "COALESCE(r.target_date, r.created_at) DESC, CASE r.priority WHEN 'Rush' THEN 1 WHEN '2-3 Days' THEN 2 ELSE 3 END";
+}
+
+$approved_orders_raw = $pdo->query("
+    SELECT r.*, c.company_name,
+           COALESCE(sb.name, b.name, 'Bicutan') AS branch,
+           COALESCE(i.item_name, r.paper_item_name, 'Special Cut Item') AS item_name,
+           COALESCE(i.sku, 'SPECIAL') AS sku
+    FROM dbo.stock_requests r
+    LEFT JOIN dbo.companies c ON r.company_id = c.id
+    LEFT JOIN dbo.items i ON r.item_id = i.id
+    LEFT JOIN dbo.branches sb ON r.source_branch_id = sb.id
+    LEFT JOIN dbo.branches b ON r.branch_id = b.id
+    WHERE r.status IN ('Approved', 'Ready for Delivery')
+    ORDER BY {$stage1Order}
+")->fetchAll(PDO::FETCH_ASSOC);
+$approved_orders = groupBicutanTrackingOrders($approved_orders_raw);
+
+$scheduled_orders_raw = $pdo->query("
+    SELECT r.*, c.company_name,
+           COALESCE(sb.name, b.name, 'Bicutan') AS branch,
+           COALESCE(i.item_name, r.paper_item_name, 'Special Cut Item') AS item_name,
+           COALESCE(i.sku, 'SPECIAL') AS sku
+    FROM dbo.stock_requests r
+    LEFT JOIN dbo.companies c ON r.company_id = c.id
+    LEFT JOIN dbo.items i ON r.item_id = i.id
+    LEFT JOIN dbo.branches sb ON r.source_branch_id = sb.id
+    LEFT JOIN dbo.branches b ON r.branch_id = b.id
+    WHERE r.status = 'Scheduled'
+    ORDER BY CASE r.priority WHEN 'Rush' THEN 1 WHEN '2-3 Days' THEN 2 ELSE 3 END, COALESCE(r.scheduled_date, r.target_date, r.updated_at) ASC
+")->fetchAll(PDO::FETCH_ASSOC);
+$scheduled_orders = groupBicutanTrackingOrders($scheduled_orders_raw);
+
+$shipped_orders_raw = $pdo->query("
+    SELECT r.*, c.company_name,
+           COALESCE(sb.name, b.name, 'Bicutan') AS branch,
+           COALESCE(i.item_name, r.paper_item_name, 'Special Cut Item') AS item_name,
+           COALESCE(i.sku, 'SPECIAL') AS sku
+    FROM dbo.stock_requests r
+    LEFT JOIN dbo.companies c ON r.company_id = c.id
+    LEFT JOIN dbo.items i ON r.item_id = i.id
+    LEFT JOIN dbo.branches sb ON r.source_branch_id = sb.id
+    LEFT JOIN dbo.branches b ON r.branch_id = b.id
+    WHERE r.status IN ('Shipped', 'Shipping Already Accepted', 'Delayed')
+    ORDER BY r.updated_at DESC
+")->fetchAll(PDO::FETCH_ASSOC);
+$shipped_orders = groupBicutanTrackingOrders($shipped_orders_raw);
+
+$git_logs = [];
+if ($pdo->query("SELECT OBJECT_ID('dbo.transaction_logs', 'U')")->fetchColumn() !== null) {
+    $git_logs = $pdo->query("SELECT TOP (100) * FROM dbo.transaction_logs ORDER BY id DESC")->fetchAll(PDO::FETCH_ASSOC);
+}
+
+$pending_req_count = count($queues_data);
+$rush_count = 0;
+foreach ($queues_data as $qr) {
+    if (($qr['priority'] ?? '') === 'Rush') {
+        $rush_count++;
+    }
+}
+$total_stock = 0;
+foreach ($items as $it) {
+    $total_stock += (int)($it['quantity'] ?? 0);
+}
+$total_deducted_today = 0;
+if ($pdo->query("SELECT OBJECT_ID('dbo.transaction_logs', 'U')")->fetchColumn() !== null) {
+    $dedStmt = $pdo->query("
+        SELECT ISNULL(SUM(ABS(quantity_change)), 0)
+        FROM dbo.transaction_logs
+        WHERE (transaction_type = 'DEDUCTED_STOCK' OR quantity_change < 0)
+          AND CAST(created_at AS DATE) = CAST(SYSDATETIME() AS DATE)
+    ");
+    $total_deducted_today = (int)$dedStmt->fetchColumn();
+}
+
+$maxIdForSku = (int)$pdo->query("SELECT ISNULL(MAX(id), 0) FROM dbo.items")->fetchColumn();
+$next_preview_sku = 'TRX-' . str_pad((string)($maxIdForSku + 1), 6, '0', STR_PAD_LEFT);

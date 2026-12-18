@@ -107,6 +107,10 @@ function logMakatiTx(PDO $pdo, string $type, ?int $refId, string $desc, int $qty
             ':tx_d' => substr($desc, 0, 500),
             ':tx_q' => $qtyChange,
         ]);
+
+        if (function_exists('logSecurityEvent')) {
+            logSecurityEvent($pdo, $type, $desc);
+        }
     } catch (Throwable $e) {
         error_log('Makati log error: ' . $e->getMessage());
     }
@@ -426,13 +430,13 @@ function getMakatiCountdownBadge(array $req): string
     return '<span class="live-countdown" data-target="' . htmlspecialchars($targetDt, ENT_QUOTES, 'UTF-8') . '">...</span>';
 }
 
-function groupMakatiTrackingOrders(array $rows): array
+function groupRequestsByBatchReference(array $rows, string $fallbackPrefix = '#REQ-'): array
 {
     $grouped = [];
     foreach ($rows as $row) {
         $key = !empty($row['batch_reference'])
             ? (string)$row['batch_reference']
-            : ('SINGLE-' . (int)$row['id']);
+            : ($fallbackPrefix . (int)$row['id']);
 
         $qty = (int)($row['quantity'] ?? 0);
 
@@ -440,7 +444,7 @@ function groupMakatiTrackingOrders(array $rows): array
             $grouped[$key] = array_merge($row, [
                 'batch_ref_display' => !empty($row['batch_reference'])
                     ? (string)$row['batch_reference']
-                    : ('#TRK-' . (int)$row['id']),
+                    : ($fallbackPrefix . (int)$row['id']),
                 'items_in_order'    => [],
                 'request_ids'       => [],
                 'total_qty'         => 0,
@@ -458,6 +462,11 @@ function groupMakatiTrackingOrders(array $rows): array
     }
 
     return array_values($grouped);
+}
+
+function groupMakatiTrackingOrders(array $rows): array
+{
+    return groupRequestsByBatchReference($rows, '#TRK-');
 }
 
 // Add Company / Customer (with optional shipping_address)
@@ -1980,7 +1989,7 @@ foreach ($qParams as $k => $v) {
 $rStmt->bindValue(':qh_off', $q_offset, PDO::PARAM_INT);
 $rStmt->bindValue(':qh_lim', $q_limit, PDO::PARAM_INT);
 $rStmt->execute();
-$query_results = $rStmt->fetchAll(PDO::FETCH_ASSOC);
+$query_results = groupRequestsByBatchReference($rStmt->fetchAll(PDO::FETCH_ASSOC), '#REQ-');
 
 $notifStmt = $pdo->prepare("
     SELECT TOP 40 n.*, sb.name AS source_branch_name, sr.status AS related_request_status
@@ -2111,7 +2120,7 @@ $compStmt = $pdo->prepare("
 $compStmt->bindValue(':cp_off', $offset_completed, PDO::PARAM_INT);
 $compStmt->bindValue(':cp_lim', $limit_completed, PDO::PARAM_INT);
 $compStmt->execute();
-$completed_orders = $compStmt->fetchAll(PDO::FETCH_ASSOC);
+$completed_orders = groupRequestsByBatchReference($compStmt->fetchAll(PDO::FETCH_ASSOC), '#TRK-');
 
 $sort_stage1 = $_GET['sort_stage1'] ?? 'priority';
 $stage1Order = "CASE r.priority WHEN 'Rush' THEN 1 WHEN '2-3 Days' THEN 2 ELSE 3 END, COALESCE(r.target_date, r.created_at) ASC";

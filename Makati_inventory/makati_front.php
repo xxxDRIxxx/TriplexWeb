@@ -1434,31 +1434,43 @@ $active_prod_badge_count = count($ongoing_production);
     <?php elseif ($tab === 'completed'): ?>
         <header>
             <h1>Completed &amp; Delivered Items (Makati Hub)</h1>
-            <p>Showing only orders that have been confirmed as Completed or Delivered.</p>
+            <p>Showing only orders that have been confirmed as Completed or Delivered, grouped by Order/Batch Ref.</p>
         </header>
         <div class="excel-table-card">
             <table class="excel-grid">
                 <thead>
-                    <tr><th>Tracking ID</th><th>Company &amp; Details</th><th>Marking &amp; Info</th><th>Qty</th><th>Audit Trail</th><th>Status</th></tr>
+                    <tr><th>Batch / Tracking Ref</th><th>Company &amp; Items</th><th>Marking &amp; Info</th><th>Qty</th><th>Audit Trail</th><th>Status</th></tr>
                 </thead>
                 <tbody>
                     <?php if (empty($completed_orders)): ?>
                         <tr><td colspan="6" style="text-align:center; color:var(--text-muted); padding:28px;">No completed or delivered records yet.</td></tr>
                     <?php else: ?>
                         <?php foreach ($completed_orders as $comp_item): ?>
+                            <?php
+                            $compLines = !empty($comp_item['items_in_order']) && is_array($comp_item['items_in_order'])
+                                ? $comp_item['items_in_order']
+                                : [['sku' => (string)($comp_item['sku'] ?? 'N/A'), 'item_name' => (string)($comp_item['item_name'] ?? 'Item'), 'quantity' => (int)($comp_item['quantity'] ?? 0)]];
+                            $compTotalQty = !empty($comp_item['total_qty']) ? (int)$comp_item['total_qty'] : (int)($comp_item['quantity'] ?? 0);
+                            ?>
                             <tr>
-                                <td><code>#TRK-<?php echo (int)$comp_item['id']; ?></code></td>
+                                <td><code><?php echo htmlspecialchars((string)($comp_item['batch_ref_display'] ?? ('#TRK-' . (int)$comp_item['id']))); ?></code></td>
                                 <td>
-                                    <strong><?php echo htmlspecialchars((string)$comp_item['item_name']); ?></strong><?php echo getReplenishmentBadgeHtml($comp_item); ?><br>
+                                    <?php foreach ($compLines as $ln): ?>
+                                        <div style="margin-bottom:3px;">
+                                            <code><?php echo htmlspecialchars((string)$ln['sku']); ?></code>
+                                            <strong><?php echo htmlspecialchars((string)$ln['item_name']); ?></strong> (x<?php echo (int)$ln['quantity']; ?>)
+                                        </div>
+                                    <?php endforeach; ?>
+                                    <?php echo getReplenishmentBadgeHtml($comp_item); ?>
                                     <span class="branch-badge"><?php echo htmlspecialchars((string)($comp_item['branch'] ?? 'Makati')); ?></span>
-                                    <?php if (!empty($comp_item['company_name'])): ?><br><small>🏢 <?php echo htmlspecialchars((string)$comp_item['company_name']); ?></small><?php endif; ?>
+                                    <?php if (!empty($comp_item['company_name'])): ?> • <small>🏢 <?php echo htmlspecialchars((string)$comp_item['company_name']); ?></small><?php endif; ?>
                                     <?php if (!empty($comp_item['effective_shipping_address'])): ?><br><span class="ship-addr-text">📍 <?php echo htmlspecialchars((string)$comp_item['effective_shipping_address']); ?></span><?php endif; ?>
                                 </td>
                                 <td>
                                     <?php echo !empty($comp_item['marking']) ? '<span class="badge-mark">' . htmlspecialchars((string)$comp_item['marking']) . '</span>' : '<small style="color:var(--text-muted);">No Marking</small>'; ?>
                                     <?php if (!empty($comp_item['care_of'])): ?><br><span class="badge-co">c/o <?php echo htmlspecialchars((string)$comp_item['care_of']); ?></span><?php endif; ?>
                                 </td>
-                                <td><strong><?php echo number_format((int)($comp_item['quantity'] ?? 0)); ?></strong></td>
+                                <td><strong><?php echo number_format($compTotalQty); ?></strong></td>
                                 <td>
                                     <?php if (!empty($comp_item['approved_by'])): ?><small style="display:block;">✔️ Approved: <strong><?php echo htmlspecialchars((string)$comp_item['approved_by']); ?></strong></small><?php endif; ?>
                                     <?php if (!empty($comp_item['confirmed_by'])): ?><small style="display:block;">📅 Scheduled: <strong><?php echo htmlspecialchars((string)$comp_item['confirmed_by']); ?></strong></small><?php endif; ?>
@@ -1484,7 +1496,7 @@ $active_prod_badge_count = count($ongoing_production);
     <?php elseif ($tab === 'history'): ?>
         <header>
             <h1>Stock Request History &amp; Company Queries</h1>
-            <p>Manage companies/customers (including optional shipping address) and filter request history.</p>
+            <p>Manage companies/customers (including optional shipping address) and filter request history grouped by Batch Ref.</p>
         </header>
 
         <div class="catalog-grid">
@@ -1580,24 +1592,37 @@ $active_prod_badge_count = count($ongoing_production);
 
         <div class="excel-table-card">
             <table class="excel-grid">
-                <thead><tr><th>Req ID</th><th>Batch Ref</th><th>Company &amp; Shipping Address</th><th>Item Description</th><th>Requested By</th><th>Qty</th><th>Status</th><th>Timer</th></tr></thead>
+                <thead><tr><th>Batch Ref</th><th>Company &amp; Shipping Address</th><th>Item Descriptions</th><th>Requested By</th><th>Qty</th><th>Status</th><th>Timer</th></tr></thead>
                 <tbody>
                     <?php if (empty($query_results)): ?>
-                        <tr><td colspan="8" style="text-align:center; color:var(--text-muted); padding:28px;">No matching request history records found.</td></tr>
+                        <tr><td colspan="7" style="text-align:center; color:var(--text-muted); padding:28px;">No matching request history records found.</td></tr>
                     <?php else: ?>
                         <?php foreach ($query_results as $qr): ?>
+                            <?php
+                            $qLines = !empty($qr['items_in_order']) && is_array($qr['items_in_order'])
+                                ? $qr['items_in_order']
+                                : [['sku' => (string)($qr['sku'] ?? 'N/A'), 'item_name' => (string)($qr['item_name'] ?? 'Item'), 'quantity' => (int)($qr['quantity'] ?? 0)]];
+                            $qTotalQty = !empty($qr['total_qty']) ? (int)$qr['total_qty'] : (int)($qr['quantity'] ?? 0);
+                            ?>
                             <tr>
-                                <td><code>#REQ-<?php echo (int)$qr['id']; ?></code></td>
-                                <td><code><?php echo htmlspecialchars((string)($qr['batch_reference'] ?? 'N/A')); ?></code></td>
+                                <td><code><?php echo htmlspecialchars((string)($qr['batch_ref_display'] ?? $qr['batch_reference'] ?? ('#REQ-' . (int)$qr['id']))); ?></code></td>
                                 <td>
                                     <strong><?php echo htmlspecialchars((string)($qr['company_name'] ?? 'N/A')); ?></strong>
                                     <?php if (!empty($qr['effective_shipping_address'])): ?>
                                         <br><span class="ship-addr-text">📍 <?php echo htmlspecialchars((string)$qr['effective_shipping_address']); ?></span>
                                     <?php endif; ?>
                                 </td>
-                                <td><strong><?php echo htmlspecialchars((string)$qr['item_name']); ?></strong><?php echo getReplenishmentBadgeHtml($qr); ?></td>
+                                <td>
+                                    <?php foreach ($qLines as $ln): ?>
+                                        <div style="margin-bottom:3px;">
+                                            <code><?php echo htmlspecialchars((string)$ln['sku']); ?></code>
+                                            <strong><?php echo htmlspecialchars((string)$ln['item_name']); ?></strong> (x<?php echo (int)$ln['quantity']; ?>)
+                                        </div>
+                                    <?php endforeach; ?>
+                                    <?php echo getReplenishmentBadgeHtml($qr); ?>
+                                </td>
                                 <td><?php echo htmlspecialchars((string)($qr['requested_by'] ?? '')); ?></td>
-                                <td><strong><?php echo number_format((int)($qr['quantity'] ?? 0)); ?></strong></td>
+                                <td><strong><?php echo number_format($qTotalQty); ?></strong></td>
                                 <td><span class="badge badge-success"><?php echo htmlspecialchars((string)($qr['status'] ?? '')); ?></span></td>
                                 <td><?php echo getMakatiCountdownBadge($qr); ?></td>
                             </tr>
